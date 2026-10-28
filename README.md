@@ -1,6 +1,6 @@
 # setup-ssh
 
-Windows OpenSSH 服务端 / 客户端一键安装与配置脚本（PowerShell 5.1+，当前版本 **v7.6**），附 Linux 端 `setup-ssh.sh`。
+Windows OpenSSH 服务端 / 客户端一键安装与配置脚本（PowerShell 5.1+，当前版本 **v7.7**），附 Linux 端 `setup-ssh.sh`。
 
 面向“全新系统装不上、装上了连不上、连上了密钥登录又失败”这类真实场景，把主机密钥、ACL、账号 profile、防火墙、客户端密钥、自检等一整套流程做成可重复执行的幂等脚本。所有关键修复都有实机复现依据，详见脚本文件头的版本说明。
 
@@ -11,6 +11,7 @@ Windows OpenSSH 服务端 / 客户端一键安装与配置脚本（PowerShell 5.
 ## 功能特性
 
 - **多级安装降级链**：`Add-WindowsCapability` → `DISM` → 本地离线包 → `winget` → GitHub 官方包，适配无外网 / 被墙 / 组件库损坏的机器。
+- **离线优先安装**（v7.7）：安装前对 Windows Update / GitHub 做 DNS + TCP 443 快速探测；完全离线且确有本地包时优先使用离线包，跳过必然失败的联网路径。离线负载按「Microsoft 签名（全部 exe/dll）→ SHA256SUMS 哈希清单 → 随包分发的命名包」信任；有清单但校验失败会拒绝，GitHub 便携版无签名负载不再被误拒。
 - **主机密钥自愈**：全新系统缺 `rsa/ecdsa/ed25519` 主机密钥时主动补齐；检测到带口令或被改坏的旧密钥会自动改名保留并重建。
 - **ACL / owner 强制规范化**（v7.4）：主机私钥、`sshd_config`、数据目录只保留 `SYSTEM` + `Administrators`，owner 也必须是二者之一。这解决了“管理员跑 `sshd -t` 能过、服务却起不来（SCM 7034）”和“公钥登录 Permission denied”的根因。
 - **规避 `Match Group administrators` 崩溃**：Windows OpenSSH 9.5.6.2 / 10.0p2 均实测复现鉴权子进程 `0xc0000005` 崩溃；脚本会自动注释该配置块，统一使用用户级 `authorized_keys`。
@@ -55,7 +56,7 @@ setup-ssh.bat
 # 只配置客户端（生成密钥、ssh-agent），不装服务端
 .\setup-ssh.ps1 -ClientOnly
 
-# 无外网 / 被墙：优先使用脚本目录下的离线包
+# 无外网 / 被墙：v7.7 会自动检测并优先使用离线包；-PreferOffline 可强制
 .\setup-ssh.ps1 -PreferOffline
 .\setup-ssh.ps1 -PackagePath 'D:\pkg\OpenSSH-Offline-Bundle.zip'
 
@@ -65,18 +66,28 @@ setup-ssh.bat
 
 > 服务端安装与卸载需要管理员权限；`-ClientOnly` 不需要。`setup-ssh.bat` 会自动提权并转发参数。
 
-### 离线安装
+### 离线安装（v7.7 自动启用）
 
 离线包**不在本仓库中**（体积原因），可从 [Releases](https://github.com/Misszyw/setup-ssh/releases) 下载，或自行准备以下任一种，放在脚本同目录或上级目录：
 
 ```text
 setup-ssh.ps1
-OpenSSH-Offline-Bundle.zip     ← 内含 OpenSSH-Win64 负载
-# 或解出的目录：
-payload\sshd.exe ...
+OpenSSH-Offline-Bundle.zip     ← 内含 payload（sshd.exe 等）
+# 或解出的整包目录：
+OpenSSH-Offline-Bundle\payload\sshd.exe ...
+# 散装 payload / OpenSSH-Win64 目录不会被自动信任，请用 -PackagePath 指定
 ```
 
-`-PreferOffline` 会优先走离线路径；普通模式下离线包位于降级链的 `DISM` 之后、`winget` 之前。
+- 安装前会探测 Windows Update / GitHub 的连通性（DNS + TCP 443，各 2 秒）。**完全离线且确有本地离线包时自动优先使用**，跳过 `Add-WindowsCapability` / `DISM` / `winget` / GitHub 等必然失败的路径，不再空转 1~2 分钟。
+- 探测只是启发式：离线且没有离线包、或离线包安装失败时，会回到联网链路再试（系统代理 / WSUS 环境可能直连不通但更新可用），不会直接退出。
+- `-PreferOffline` 仍可强制优先离线包；联网环境下离线包位于降级链的 `DISM` 之后、`winget` 之前。组件处于 `InstallPending` 时仍优先重启落地，不抢装。
+- 离线负载按四级信任校验（**有清单时以清单为准**，无清单才看签名）：
+  1. 负载内有 `SHA256SUMS.txt` 且覆盖全部文件、哈希全部匹配（`Build-Bundle.ps1` 自动生成）；
+  2. `sshd.exe` 等**全部 `.exe` / `.dll`** 都具备有效 Microsoft Authenticode 签名（系统 FoD 采集的包）；
+  3. 随脚本分发的**命名包**（`OpenSSH-Offline-Bundle.zip` / 同名解出目录），未签名时记录告警后继续；
+  4. 其余情况拒绝。**有清单但校验失败会直接拒绝**（仅显式 `-PackagePath` 可人工绕过）。
+
+> **信任边界**：自动探测只信任命名的 `OpenSSH-Offline-Bundle` 包；散装 `payload` / `OpenSSH-Win64` 目录或 zip 不会自动获得信任，必须用 `-PackagePath` 显式指定。GitHub/Win32-OpenSSH 便携版的二进制本身不带 Authenticode 签名；在便携版机器上用 `Build-Bundle.ps1` 重新采集的离线包属于第 2/3 级。显式 `-PackagePath` 视为人工确认，且显式路径不可用时不会静默改用其它包。日志会记录负载来源、`sshd` 版本与 SHA-256，便于跨机比对。
 
 ---
 
@@ -115,7 +126,7 @@ sudo bash setup-ssh.sh --create-user=ops        # 创建可登录用户（可选
 | `-Uninstall` | 停止并删除 sshd 服务与配置（需管理员）。 |
 | `-RebootNow` | 组件已暂存需重启时，注册续跑任务并立即重启，登录后自动继续。 |
 | `-ResumeAfterReboot` | 内部参数，由续跑任务调用，一般无需手动指定。 |
-| `-PreferOffline` | 优先使用本地离线负载，跳过联网安装路径。 |
+| `-PreferOffline` | 优先使用命名的 `OpenSSH-Offline-Bundle` 离线包；v7.7 起完全离线时会自动启用，一般无需手动指定。散装目录请用 `-PackagePath`。 |
 | `-PackagePath <path>` | 显式指定离线包（zip 或含 `sshd.exe` 的目录）。 |
 | `-Help` | 显示完整帮助。 |
 
@@ -128,7 +139,7 @@ sudo bash setup-ssh.sh --create-user=ops        # 创建可登录用户（可选
 正常模式共 8 步（`-ClientOnly` 4 步，`-Preflight` / `-Uninstall` 2 步）：
 
 1. **环境预检**：系统版本、组件状态、待重启标记、现有 sshd 服务。
-2. **安装 OpenSSH Server**：按降级链选择安装方式，识别 `InstallPending` 等待重启状态。
+2. **安装 OpenSSH Server**：先探测 Windows Update / GitHub 连通性（v7.7），离线时优先本地离线包；否则按降级链选择安装方式，识别 `InstallPending` 等待重启状态。
 3. **配置 sshd**：补齐/自愈主机密钥，写 `sshd_config`（备份保留最近 3 份），`sshd -t` 语法校验，规范化 ACL/owner。
 4. **配置防火墙**：见下节。
 5. **配置登录账号**：创建/启用账号，处理 profile，写 `authorized_keys`（含 SYSTEM/Administrators ACL）。
@@ -193,7 +204,10 @@ Get-NetFirewallRule -PolicyStore ActiveStore | Where-Object DisplayName -match '
 v7.6 会自动创建 `Profile=Any` 规则；旧版本请手动补建。
 
 **组件一直显示 InstallPending / 0x800f0954**
-系统存在待重启的组件操作。重启后重跑，或使用 `-RebootNow` 自动续跑；也可改用 `-PreferOffline`。
+系统存在待重启的组件操作。重启后重跑，或使用 `-RebootNow` 自动续跑。注意：`InstallPending` 时脚本优先重启落地，`-PreferOffline` 不会抢装。
+
+**离线安装报 `0x80240438` / 负载 `NotSigned` / winget `0x8A15000F`**
+`0x80240438` 是 DNS 解析失败（无外网），`Add-WindowsCapability` 与 `DISM` 会报同一个码；winget 的 `0x8A15000F` 表示源索引不可用。v7.7 会先探测网络，完全离线时直接使用本地离线包。若日志仍出现 `NotSigned`，说明负载来自 GitHub 便携版（其二进制本身不签名），v7.7 会按哈希清单或包内负载继续；也可用 `-PackagePath` 显式指定离线包。
 
 **微软账号不能用密码 SSH 登录**
 这是预期行为：微软账号（MSA）不适用于 Windows OpenSSH 的密码认证。请使用本地账号或密钥登录。
@@ -215,6 +229,7 @@ v7.6 会自动创建 `Profile=Any` 规则；旧版本请手动补建。
 
 | 版本 | 重点 |
 |---|---|
+| v7.7 | 联网快速探测与离线优先；离线负载四级信任（全部二进制签名 / 哈希清单 / 命名包 / 拒绝），修复无签名离线包被永久拒绝；完整性失败拒绝、离线误判回退联网、不执行负载内脚本、错误码解读、临时目录清理。 |
 | v7.6 | 防火墙判定按全部活动 Profile / ActiveStore(GPO) / 规则作用域校验；Block 与策略失败不再报成功；端口范围匹配；批量过滤器。 |
 | v7.5 | 初步修复“Private-only 规则被误判已放行”。 |
 | v7.4 | 主机私钥 ACL/owner 强制规范化，解决 SCM 7034 与公钥失败根因。 |
@@ -232,7 +247,7 @@ v7.6 会自动创建 `Profile=Any` 规则；旧版本请手动补建。
 
 | 文件 | 说明 |
 |---|---|
-| `setup-ssh.ps1` | 主脚本（v7.6）。 |
+| `setup-ssh.ps1` | 主脚本（v7.7）。 |
 | `setup-ssh.bat` | 双击入口，自动提权并转发参数。 |
 | `fix-sshd-keys.ps1/.cmd` | 主机密钥 ACL/owner 修复工具（独立版）。 |
 | `setup-ssh.sh` | Linux 端安装脚本（多发行版 + 防火墙后端自动选择）。 |

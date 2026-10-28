@@ -1,9 +1,34 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-    Windows OpenSSH 一键安装与配置（服务端 + 客户端），v7.6 实测修正版。
+    Windows OpenSSH 一键安装与配置（服务端 + 客户端），v7.7 实测修正版。
 
 .DESCRIPTION
+    === v7.7 修复（2026-10-28，目标机实测 + 3 路对抗性审查加固）===
+    【1】根因：v7.1 起 Install-FromPayload 要求 sshd.exe 具备 Microsoft Authenticode
+        签名。系统 FoD 采集的负载有签名（本仓库内置包即如此），但 GitHub/Win32-OpenSSH
+        便携版二进制本身不签名（NotSigned）；在便携版机器上重新 Build-Bundle 采集的
+        离线包因此被永久拒绝 —— 目标机完全离线时（WU/DISM 报 0x80240438 = DNS 解析
+        失败、winget 源不可用、GitHub 无法解析），整条降级链必然全灭。
+        现改为四级信任 + 命名包边界：负载内 SHA256SUMS（存在则以清单为准）→
+        Microsoft 签名（全部 .exe/.dll）→ 命名包（OpenSSH-Offline-Bundle，未签名
+        告警后继续）→ 其余拒绝；有清单但校验失败（Invalid）一律拒绝，只有显式
+        -PackagePath 可人工绕过。散装 payload / Win64 目录不再自动获得信任，
+        必须用 -PackagePath 指定。
+    【2】离线探测：安装前对 Windows Update / GitHub 分别做 DNS + TCP 443 快速探测
+        （DNS/TCP 各 2s）。完全离线且确有本地包时优先本地包，跳过必然失败的
+        Add-WindowsCapability / DISM / winget / GitHub；无包或包安装失败时回到联网
+        链路（探测只是启发式，代理/WSUS 环境直连不通但更新可能可用），不再直接 exit。
+    【3】错误码解读：0x80240438（DNS/无外网）、0x8024402C/0x80244018（代理/403）、
+        0x800F0954（WSUS/GPO）、0x800F081F（无组件源）、winget 0x8A15000F（源不可用）
+        在失败处直接打印含义与处置方向。
+    【4】离线包只解析/解压一次（原先 -PreferOffline 与常规降级各解压一遍）；
+        安装失败或被拒时清理临时解压目录（原先只在成功路径清理，失败会残留 TEMP）。
+    【5】日志记录负载来源、sshd 版本与 SHA-256，便于跨机比对与事后追溯。
+    【6】安全加固：不执行负载内的 install-sshd.ps1（任意脚本执行面），统一用 sc.exe
+        注册/修正服务；拒绝符号链接/junction；逐文件复制兼容含 [ ] 的路径；清单
+        拒绝绝对路径与 .. 穿越。
+
     === v7.6 修复（2026-10-20，4 路对抗性审查后的加固；本机只读实测验证）===
     【1】多活动网络必须【全部】覆盖：v7.5 用「任一活动 Profile 命中」判定，双网卡
         （如 Private + Public）时 Private-only 旧规则仍会被误判已放行，原故障复现。
@@ -280,9 +305,9 @@
     一般不需要手动指定。
 
 .PARAMETER PreferOffline
-    跳过联网路径（Add-WindowsCapability / DISM），优先用脚本目录里的离线包
-    （OpenSSH-Offline-Bundle.zip 或解出的 payload 目录）完成服务端安装。
-    无外网/被墙机器建议直接用它。未找到离线包时自动回退常规链路。
+    强制优先使用脚本目录里的命名离线包（OpenSSH-Offline-Bundle.zip 或同名解出
+    目录）。v7.7 起目标机完全离线时会自动这样做，一般无需手动指定。
+    散装 payload 目录请用 -PackagePath 显式指定。未找到离线包时自动回退常规链路。
 
 .PARAMETER PackagePath
     显式指定离线包路径（zip 或含 sshd.exe 的目录），优先于目录自动探测。
@@ -637,89 +662,315 @@ function New-EmptyPassphraseKey {
     return (& $verify ([int]$LASTEXITCODE))
 }
 
+# v7.7: 快速联网探测（DNS + TCP 443，DNS/TCP 各 2s）。完全离线时
+# Add-WindowsCapability/DISM 报 0x80240438（DNS 解析失败）、winget 报源不可用、
+# GitHub 直接解析失败 —— 这些路径耗时且必然失败，提前探测以便跳过。
+function Test-HostReachable {
+    param([string]$Name, [int]$TimeoutMs = 2000)
+    $dns = $false
+    try {
+        # 用异步解析加超时上限：DNS 服务器无响应时 GetHostAddresses 可能阻塞十秒以上
+        $iar = [System.Net.Dns]::BeginGetHostAddresses($Name, $null, $null)
+        if ($iar.AsyncWaitHandle.WaitOne($TimeoutMs)) {
+            $addrs = [System.Net.Dns]::EndGetHostAddresses($iar)
+            $dns = [bool]($addrs -and $addrs.Count -gt 0)
+        }
+    } catch { $dns = $false }
+    $tcp = $false
+    if ($dns) {
+        $client = $null
+        try {
+            $client = New-Object System.Net.Sockets.TcpClient
+            $iar = $client.BeginConnect($Name, 443, $null, $null)
+            if ($iar.AsyncWaitHandle.WaitOne($TimeoutMs)) {
+                $client.EndConnect($iar)
+                $tcp = $true
+            }
+        } catch { $tcp = $false }
+        finally { if ($client) { $client.Close() } }
+    }
+    return [pscustomobject]@{ Name = $Name; Dns = $dns; Tcp = $tcp; Ok = $tcp }
+}
+
+function Format-HostReach {
+    param($Probe)
+    if (-not $Probe) { return '未知' }
+    if ($Probe.Ok) { return '可达' }
+    if (-not $Probe.Dns) { return '不可达（DNS 解析失败）' }
+    return 'DNS 可解析但 TCP 443 被拦'
+}
+
+# v7.7: 错误码 → 人话（离线机上 WU/DISM/winget 的失败会成串出现，避免只看到裸数字）
+function Get-ErrorHint {
+    param([string]$Text)
+    if (-not $Text) { return '' }
+    $map = @(
+        @{ P = '0x80240438|0x80072EE7|\b11001\b|NAME_NOT_RESOLVED|未能解析此远程名称'; H = 'DNS 解析失败/无外网（Windows Update、DISM 与 GitHub 都会失败）' },
+        @{ P = '0x8024402C|0x80244018|0x80072EE2|forbidden|HTTP 403'; H = '代理或防火墙拦截了 Windows Update（HTTP 403 / 超时）' },
+        @{ P = '0x800F0954'; H = 'WSUS/GPO 指定了更新源，禁止回退到 Windows Update' },
+        @{ P = '0x800F081F|0x800F0906'; H = '没有可用的组件源（离线或源版本不匹配）' },
+        @{ P = '0x8A15000F|1978335217'; H = 'winget 源索引不可用（离线/源未初始化）' }
+    )
+    foreach ($m in $map) { if ($Text -match $m.P) { return $m.H } }
+    return ''
+}
+
+function Format-Win32Code {
+    param([int]$Code)
+    return ('0x{0:X8}' -f ([uint32]([int64]$Code -band 4294967295L)))
+}
+
+# v7.7: 离线负载信任判定（对抗性审查后加固）：
+#   Signed   —— 负载内全部 .exe/.dll 都是有效的 Microsoft Authenticode 签名
+#   Manifest —— 负载内有 SHA256SUMS.txt，清单覆盖全部文件且哈希全部匹配
+#   None     —— 未签名且无清单（GitHub 便携版机器上重新采集的包属于此类）
+#   Invalid  —— 有清单但校验失败（损坏/篡改/路径非法/文件未覆盖），必须拒绝
+# 只在 sshd.exe 上验签会被「签名 sshd + 放入恶意 DLL/脚本」绕过，故 Signed 覆盖全部二进制；
+# 清单必须自洽且覆盖全部文件，校验失败不再降级为“无清单”。
+function Get-PayloadTrust {
+    param([string]$PayloadDir)
+    $base = ([IO.Path]::GetFullPath($PayloadDir)).TrimEnd('\', '/')
+
+    # 清单优先：有清单时以清单为准（即使二进制有签名，也能发现文件被改动/清单损坏）。
+    # 清单只认负载目录内的（不读父目录，避免误吃脚本目录里无关的清单）。
+    $manifest = $null
+    foreach ($name in @('SHA256SUMS.txt', 'SHA256SUMS')) {
+        $m = Join-Path $base $name
+        if (Test-Path -LiteralPath $m -PathType Leaf) { $manifest = $m; break }
+    }
+    if ($manifest) {
+        $count = 0
+        $bad = @()
+        $listed = @{}
+        try {
+            foreach ($line in @(Get-Content -LiteralPath $manifest -ErrorAction Stop)) {
+                $line = (([string]$line) -replace '^\uFEFF', '').Trim()
+                if (-not $line -or $line.StartsWith('#')) { continue }
+                if ($line -match '^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
+                    $want = $Matches[1].ToLowerInvariant()
+                    $rel  = (($Matches[2] -replace '/', '\')).Trim()
+                    # 拒绝绝对路径与 .. 穿越；清单只能引用负载内部文件
+                    if ([IO.Path]::IsPathRooted($rel) -or $rel -match '(^|\\)\.\.(\\|$)') {
+                        $bad += "badpath:$rel"
+                        continue
+                    }
+                    $listed[$rel.ToLowerInvariant()] = $true
+                    $f = Join-Path $base $rel
+                    if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { $bad += "missing:$rel"; continue }
+                    $count++
+                    $got = (Get-FileHash -LiteralPath $f -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+                    if ($got -ne $want) { $bad += "mismatch:$rel" }
+                }
+            }
+        } catch { $bad += $_.Exception.Message }
+        $uncovered = @(Get-ChildItem -LiteralPath $base -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            $rel = $_.FullName.Substring($base.Length).TrimStart('\', '/')
+            if ($rel -notmatch '^(SHA256SUMS\.txt|SHA256SUMS)$' -and -not $listed.ContainsKey($rel.ToLowerInvariant())) { $rel }
+        })
+        if ($count -gt 0 -and -not $bad.Count -and -not $uncovered.Count) {
+            return [pscustomobject]@{ Level = 'Manifest'; Detail = ('SHA256SUMS 校验通过（' + $count + ' 个文件）') }
+        }
+        $why = @()
+        if ($bad.Count) { $why += ((@($bad | Select-Object -First 4)) -join ', ') }
+        if ($uncovered.Count) { $why += ('未覆盖: ' + ((@($uncovered | Select-Object -First 6)) -join ',')) }
+        return [pscustomobject]@{ Level = 'Invalid'; Detail = ('清单校验失败: ' + ($why -join '; ')) }
+    }
+
+    # 无清单：全部 .exe/.dll 都是 Microsoft 签名才算 Signed
+    # （只在 sshd.exe 上验签会被「签名 sshd + 恶意 DLL」绕过）
+    $binaries = @(Get-ChildItem -LiteralPath $base -Recurse -File -Force -ErrorAction SilentlyContinue |
+                  Where-Object { $_.Extension -in @('.exe', '.dll') })
+    $unsigned = @()
+    foreach ($b in $binaries) {
+        try {
+            $s = Get-AuthenticodeSignature -LiteralPath $b.FullName -ErrorAction Stop
+            if ($s.Status -ne 'Valid' -or -not $s.SignerCertificate -or ([string]$s.SignerCertificate.Subject) -notmatch 'Microsoft') {
+                $unsigned += $b.Name
+            }
+        } catch { $unsigned += ($b.Name + ': ' + $_.Exception.Message) }
+    }
+    if ($binaries.Count -gt 0 -and -not $unsigned.Count) {
+        $subject = ''
+        try { $subject = [string](Get-AuthenticodeSignature -LiteralPath (Join-Path $base 'sshd.exe') -ErrorAction Stop).SignerCertificate.Subject } catch { }
+        return [pscustomobject]@{ Level = 'Signed'; Detail = ('全部二进制 Authenticode 有效: ' + $subject) }
+    }
+    $sigDetail = if ($unsigned.Count) { '未签名/无效: ' + ((@($unsigned | Select-Object -First 3)) -join ', ') }
+                 else { '未找到 .exe/.dll' }
+    return [pscustomobject]@{ Level = 'None'; Detail = ('签名=' + $sigDetail + '；无 SHA256SUMS 清单') }
+}
+
 # v7: 解析本地离线负载目录（含 sshd.exe）。候选：显式 -PackagePath（zip 或目录）→
 # 脚本目录下的常见布局（bundle zip / 解出的 payload / Win64 zip）→ 上级目录的 bundle zip。
 # 全新系统常无外网或被墙：有离线负载即可不依赖 WU / winget / GitHub 完成安装。
+# v7.7: 返回对象（Dir / Source / FromPackage / ExtractRoot），供信任判定与临时目录清理使用。
 function Resolve-OfflinePayload {
     param([string]$ExplicitPath = "")
     $here = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
-    $cands = @(
-        (Join-Path $here 'OpenSSH-Offline-Bundle'),
-        (Join-Path $here 'payload'),
-        (Join-Path $here 'OpenSSH-Win64')
+    $dirCands = @(
+        [pscustomobject]@{ Path = (Join-Path $here 'OpenSSH-Offline-Bundle'); FromPackage = $true },
+        [pscustomobject]@{ Path = (Join-Path $here 'payload'); FromPackage = $false },
+        [pscustomobject]@{ Path = (Join-Path $here 'OpenSSH-Win64'); FromPackage = $false }
     )
-    $zips = @(
-        (Join-Path $here 'OpenSSH-Offline-Bundle.zip'),
-        (Join-Path $here 'OpenSSH-Win64.zip'),
-        (Join-Path (Split-Path $here -Parent) 'OpenSSH-Offline-Bundle.zip')
+    $zipCands = @(
+        [pscustomobject]@{ Path = (Join-Path $here 'OpenSSH-Offline-Bundle.zip'); FromPackage = $true },
+        [pscustomobject]@{ Path = (Join-Path $here 'OpenSSH-Win64.zip'); FromPackage = $false },
+        [pscustomobject]@{ Path = (Join-Path (Split-Path $here -Parent) 'OpenSSH-Offline-Bundle.zip'); FromPackage = $true }
     )
     if ($ExplicitPath) {
-        if (Test-Path -LiteralPath $ExplicitPath -PathType Container) { $cands = @($ExplicitPath) + $cands }
-        else { $zips = @($ExplicitPath) + $zips }
+        # 显式路径只认它自己：拼错/不可用时必须失败，不能静默改用别的包
+        # （否则调用方仍按「-PackagePath 人工确认」信任回退包）
+        if (Test-Path -LiteralPath $ExplicitPath -PathType Container) {
+            $dirCands = @([pscustomobject]@{ Path = $ExplicitPath; FromPackage = $false })
+            $zipCands = @()
+        } else {
+            $dirCands = @()
+            $zipCands = @([pscustomobject]@{ Path = $ExplicitPath; FromPackage = $false })
+        }
     }
-    $result = $null
-    foreach ($c in $cands) {
-        if (-not $c) { continue }
+    foreach ($c in $dirCands) {
+        if (-not $c.Path) { continue }
         foreach ($sub in @('', 'payload')) {
-            $d = if ($sub) { Join-Path $c $sub } else { $c }
-            if (Test-Path -LiteralPath (Join-Path $d 'sshd.exe')) { $result = $d; break }
-        }
-        if ($result) { break }
-    }
-    if (-not $result) {
-        foreach ($z in $zips) {
-            if (-not $z -or -not (Test-Path -LiteralPath $z -PathType Leaf)) { continue }
-            try {
-                $ex = Join-Path $env:TEMP ('openssh-payload-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-                Expand-Archive -LiteralPath $z -DestinationPath $ex -Force -ErrorAction Stop
-                Log "offline payload extracted: $z -> $ex"
-                # v7.1: 含多架构时优先 Win64（原「递归取第一个」可能选中 Win32）
-                $hits = @(Get-ChildItem -LiteralPath $ex -Recurse -Filter 'sshd.exe' -File -ErrorAction SilentlyContinue)
-                if ($hits.Count -gt 0) {
-                    $best = @($hits | Where-Object { $_.FullName -match 'Win64' -and $_.FullName -notmatch 'Win32' } | Select-Object -First 1)
-                    if (-not $best.Count) { $best = @($hits | Select-Object -First 1) }
-                    $result = $best[0].DirectoryName; break
-                }
-            } catch { Log "offline payload extract failed: $z : $($_.Exception.Message)" }
+            $d = if ($sub) { Join-Path $c.Path $sub } else { $c.Path }
+            if (Test-Path -LiteralPath (Join-Path $d 'sshd.exe')) {
+                Log "offline payload resolved: $d (source=dir, package=$($c.FromPackage))"
+                return [pscustomobject]@{ Dir = $d; Source = ('directory: ' + $d); FromPackage = $c.FromPackage; ExtractRoot = '' }
+            }
         }
     }
-    if ($result) { Log "offline payload resolved: $result" }
+    foreach ($z in $zipCands) {
+        if (-not $z.Path -or -not (Test-Path -LiteralPath $z.Path -PathType Leaf)) { continue }
+        try {
+            $ex = Join-Path $env:TEMP ('openssh-payload-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+            Expand-Archive -LiteralPath $z.Path -DestinationPath $ex -Force -ErrorAction Stop
+            Log "offline payload extracted: $($z.Path) -> $ex"
+            # v7.1: 含多架构时优先 Win64（原「递归取第一个」可能选中 Win32）
+            $hits = @(Get-ChildItem -LiteralPath $ex -Recurse -Filter 'sshd.exe' -File -ErrorAction SilentlyContinue)
+            if ($hits.Count -gt 0) {
+                $best = @($hits | Where-Object { $_.FullName -match 'Win64' -and $_.FullName -notmatch 'Win32' } | Select-Object -First 1)
+                if (-not $best.Count) { $best = @($hits | Select-Object -First 1) }
+                Log "offline payload resolved: $($best[0].DirectoryName) (source=$($z.Path), package=$($z.FromPackage))"
+                return [pscustomobject]@{ Dir = $best[0].DirectoryName; Source = ('zip: ' + $z.Path); FromPackage = $z.FromPackage; ExtractRoot = $ex }
+            }
+            Remove-Item -LiteralPath $ex -Recurse -Force -ErrorAction SilentlyContinue
+        } catch {
+            Log "offline payload extract failed: $($z.Path) : $($_.Exception.Message)"
+            if ($ex -and (Test-Path -LiteralPath $ex)) { Remove-Item -LiteralPath $ex -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
     # v7.1: 显式指定的路径不可用时明确告警（不再静默改用其它候选）
-    elseif ($ExplicitPath) { Write-Warn "指定的离线包不可用（zip 或含 sshd.exe 的目录）: $ExplicitPath" }
-    return $result
+    if ($ExplicitPath) { Write-Warn "指定的离线包不可用（zip 或含 sshd.exe 的目录）: $ExplicitPath" }
+    return $null
 }
 
 # v7: 从离线负载安装 OpenSSH Server（复制到 System32\OpenSSH，与系统内置布局一致）。
-# v7.1: 默认校验负载内 sshd.exe 的 Microsoft Authenticode 签名（-TrustPayload 跳过，
-#       显式 -PackagePath 视为已人工确认）；注册后复核服务（防"复制成功但服务没注册"
-#       的假成功）；补建 ssh-agent 服务；sc.exe 改免内嵌引号写法（pwsh7 会把引号转义成
-#       字面 \" 传参）；成功后清理临时解压目录。返回 sshd.exe 路径，失败返回 $null。
+# v7.1: 注册后复核服务（防"复制成功但服务没注册"的假成功）；补建 ssh-agent 服务；
+#       sc.exe 改免内嵌引号写法（pwsh7 会把引号转义成字面 \" 传参）。
+# v7.7: 信任判定改为三级（见 Get-PayloadTrust）；失败/被拒时清理临时解压目录；
+#       记录负载版本与哈希。返回 sshd.exe 路径，失败返回 $null。
 function Install-FromPayload {
-    param([string]$PayloadDir, [switch]$TrustPayload)
+    param(
+        [string]$PayloadDir,
+        [switch]$TrustPayload,
+        [switch]$PackageTrusted,
+        [string]$ExtractRoot = ""
+    )
     if (-not $PayloadDir -or -not (Test-Path -LiteralPath (Join-Path $PayloadDir 'sshd.exe'))) { return $null }
-    if (-not $TrustPayload) {
-        try {
-            $sig = Get-AuthenticodeSignature -LiteralPath (Join-Path $PayloadDir 'sshd.exe') -ErrorAction Stop
-            if ($sig.Status -ne 'Valid' -or -not ($sig.SignerCertificate -and $sig.SignerCertificate.Subject -match 'Microsoft')) {
-                Write-Warn "离线负载未通过 Microsoft 签名校验（$($sig.Status)），已拒绝自动使用；如确认来源可信请用 -PackagePath 显式指定"
-                return $null
-            }
-        } catch {
-            Write-Warn "离线负载签名校验失败（$($_.Exception.Message)），已拒绝自动使用"
-            return $null
+    $payloadBase = ([IO.Path]::GetFullPath($PayloadDir)).TrimEnd('\', '/')
+    $cleanup = {
+        if ($ExtractRoot -and (Test-Path -LiteralPath $ExtractRoot)) {
+            Remove-Item -LiteralPath $ExtractRoot -Recurse -Force -ErrorAction SilentlyContinue
+        } elseif ($PayloadDir -like (Join-Path $env:TEMP 'openssh-payload-*')) {
+            Remove-Item -LiteralPath $PayloadDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
+    # v7.7: 负载内不允许符号链接/junction —— 复制会跟随到负载外
+    $links = @()
+    $rootItem = Get-Item -LiteralPath $payloadBase -Force -ErrorAction SilentlyContinue
+    if ($rootItem -and ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        $links += $rootItem
+    } else {
+        $links += @(Get-ChildItem -LiteralPath $payloadBase -Recurse -Force -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })
+    }
+    if ($links.Count) {
+        $names = (@($links | Select-Object -First 3 | ForEach-Object { $_.Name })) -join ', '
+        Write-Warn "离线负载包含符号链接/junction，已拒绝: $names"
+        & $cleanup
+        return $null
+    }
+    # v7.7 安全边界：自动探测只信任命名的 OpenSSH-Offline-Bundle（PackageTrusted）；
+    # 散装 payload / Win64 目录、任意目录都必须用 -PackagePath 显式确认。
+    # 否则“脚本下载目录里被投放 payload\sshd.exe”会被自动提权执行。
+    if (-not $PackageTrusted -and -not $TrustPayload) {
+        Write-Warn "离线负载既不是命名的 OpenSSH-Offline-Bundle 包，也未用 -PackagePath 显式指定；已拒绝（散装目录请用 -PackagePath）"
+        & $cleanup
+        return $null
+    }
+    try { $trust = Get-PayloadTrust -PayloadDir $payloadBase }
+    catch { $trust = [pscustomobject]@{ Level = 'Invalid'; Detail = ('信任校验异常: ' + $_.Exception.Message) } }
+    $trustLevel  = if ($trust) { [string]$trust.Level } else { 'Invalid' }
+    $trustDetail = if ($trust) { $trust.Detail } else { '信任校验未返回结果' }
+    if ($trustLevel -eq 'Invalid') {
+        # 完整性失败（有清单但不匹配/文件缺失/路径非法）不能靠“随包分发”放行
+        if (-not $TrustPayload) {
+            Write-Warn "离线负载完整性校验失败（$trustDetail），已拒绝安装；如确认来源可信请用 -PackagePath 显式指定"
+            & $cleanup
+            return $null
+        }
+        Write-Warn "离线负载完整性校验失败（$trustDetail），按 -PackagePath 人工确认继续"
+    } elseif ($trustLevel -eq 'None') {
+        if ($TrustPayload) {
+            Write-Warn "离线负载未签名且无哈希清单（$trustDetail），按 -PackagePath 人工确认继续"
+        } elseif ($PackageTrusted) {
+            Write-Warn "离线负载未签名且无哈希清单（$trustDetail）；按随脚本分发的包内负载继续"
+        } else {
+            Write-Warn "离线负载未签名且无哈希清单（$trustDetail），已拒绝自动使用；如确认来源可信请用 -PackagePath 显式指定"
+            & $cleanup
+            return $null
+        }
+    } else {
+        Write-Host ("    负载校验: {0}（{1}）" -f $trustLevel, $trustDetail) -ForegroundColor DarkGray
+        Log ("payload trust={0}: {1}" -f $trustLevel, $trustDetail)
+    }
     try {
+        try {
+            $vi = (Get-Item -LiteralPath (Join-Path $payloadBase 'sshd.exe')).VersionInfo
+            $hash = (Get-FileHash -LiteralPath (Join-Path $payloadBase 'sshd.exe') -Algorithm SHA256 -ErrorAction Stop).Hash
+            Log ("payload sshd: FileVersion={0} ProductVersion={1} sha256={2}" -f $vi.FileVersion, $vi.ProductVersion, $hash)
+        } catch { }
         $dst = Join-Path $env:WINDIR 'System32\OpenSSH'
         $svc = Get-Service -Name sshd -ErrorAction SilentlyContinue
         if ($svc -and $svc.Status -ne 'Stopped') { Stop-Service sshd -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 400 }
         if (-not (Test-Path -LiteralPath $dst)) { New-Item -ItemType Directory -Force -Path $dst | Out-Null }
-        Copy-Item -Path (Join-Path $PayloadDir '*') -Destination $dst -Recurse -Force -ErrorAction Stop
+
+        # v7.7: 逐文件复制（LiteralPath 兼容含 [ ] 的目录）；跳过清单与脚本，
+        # 不执行负载内的 install-sshd.ps1（任意脚本执行面）
+        $copied = 0
+        $skippedScripts = @()
+        foreach ($f in @(Get-ChildItem -LiteralPath $payloadBase -Recurse -File -Force -ErrorAction Stop)) {
+            $rel = $f.FullName.Substring($payloadBase.Length).TrimStart('\', '/')
+            if ($rel -ieq 'SHA256SUMS.txt' -or $rel -ieq 'SHA256SUMS') { continue }
+            if ($f.Extension -in @('.ps1', '.psm1', '.psd1')) { $skippedScripts += $rel; continue }
+            $target = Join-Path $dst $rel
+            $tdir = Split-Path $target -Parent
+            if ($tdir -and -not (Test-Path -LiteralPath $tdir)) { New-Item -ItemType Directory -Force -Path $tdir | Out-Null }
+            Copy-Item -LiteralPath $f.FullName -Destination $target -Force -ErrorAction Stop
+            $copied++
+        }
+        if ($copied -eq 0) { throw '负载复制后没有任何文件（sshd.exe 缺失？）' }
+        if ($skippedScripts.Count) { Log ('payload: skipped script files: ' + ($skippedScripts -join ', ')) }
+        # 清掉历史版本可能残留的清单（不属于运行时组件，也避免下次 Build-Bundle 自举）
+        foreach ($n in @('SHA256SUMS.txt', 'SHA256SUMS')) {
+            $p = Join-Path $dst $n
+            if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+        }
         $sshdFull = Join-Path $dst 'sshd.exe'
-        $setupScript = Join-Path $dst 'install-sshd.ps1'
-        if (Test-Path -LiteralPath $setupScript) {
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $setupScript 2>&1 | Out-Null
-            Log "payload: ran install-sshd.ps1 (exit=$LASTEXITCODE)"
+        if (-not (Test-Path -LiteralPath $sshdFull)) { throw "sshd.exe 未复制到 $sshdFull" }
+        $svcNow = Get-Service -Name sshd -ErrorAction SilentlyContinue
+        if ($svcNow) {
+            # 已有服务时修正 binPath，避免沿用旧安装（Program Files/失效路径）
+            & sc.exe config sshd binPath= $sshdFull start= auto obj= LocalSystem 2>&1 | Out-Null
+            Log "payload: sc config sshd (exit=$LASTEXITCODE)"
         } else {
             & sc.exe create sshd binPath= $sshdFull start= auto DisplayName= 'OpenSSH SSH Server' obj= LocalSystem 2>&1 | Out-Null
             Log "payload: sc create sshd (exit=$LASTEXITCODE)"
@@ -734,13 +985,13 @@ function Install-FromPayload {
             & sc.exe create ssh-agent binPath= $agentExe start= demand DisplayName= 'OpenSSH Authentication Agent' obj= LocalSystem 2>&1 | Out-Null
             Log "payload: sc create ssh-agent (exit=$LASTEXITCODE)"
         }
-        # v7.1: 临时解压目录只服务于本次安装，完成后清理
-        if ($PayloadDir -like (Join-Path $env:TEMP 'openssh-payload-*')) {
-            Remove-Item -LiteralPath $PayloadDir -Recurse -Force -ErrorAction SilentlyContinue
-        }
-        return (Get-SshdExePath)
+        # v7.7: 临时解压目录只服务于本次安装，成功/失败都清理
+        $result = Get-SshdExePath
+        & $cleanup
+        return $result
     } catch {
         Log "Install-FromPayload failed: $($_.Exception.Message)"
+        & $cleanup
         return $null
     }
 }
@@ -1014,6 +1265,9 @@ $script:UserReady      = ""
 $script:SshDir         = Join-Path $env:USERPROFILE '.ssh'
 $script:CfgPath        = Join-Path $env:ProgramData 'ssh\sshd_config'
 $script:NeedsRebootForStaged = $false
+$offline = $false
+$probeOffline = $false
+$payloadInfo = $null
 
 # v7.1: 记录本次显式传入的参数，供 -RebootNow 注册的续跑任务原样透传
 # （原实现只带 -ResumeAfterReboot，-Port / -AddSshUser 等在重启后全部丢失）
@@ -1028,7 +1282,7 @@ $script:ForwardArgs = (@(
 ) -join ' ')
 Log "forward args for reboot-resume: [$($script:ForwardArgs)]"
 
-Log "===== setup-ssh v7.6 start (admin=$isAdmin clientOnly=$ClientOnly resume=$script:IsResumeRun addSshUser=$AddSshUser) ====="
+Log "===== setup-ssh v7.7 start (admin=$isAdmin clientOnly=$ClientOnly resume=$script:IsResumeRun addSshUser=$AddSshUser) ====="
 
 # ============================================================
 # 步骤 1/8: 环境预检
@@ -1138,24 +1392,6 @@ if ($ClientOnly) {
     $installMode = ""
     Log "install begin: capState=$capState sshdOnDisk=$onDisk rebootPending=$($script:RebootPending)"
 
-    # v7: -PreferOffline —— 全新/无网环境优先用本地离线负载（成功则跳过全部联网路径）
-    # v7.1: 若组件已暂存待重启（InstallPending），优先走重启落地，不抢装
-    if ($PreferOffline -and -not $installed -and $capState -ne 'InstallPending') {
-        $payload = Resolve-OfflinePayload -ExplicitPath $PackagePath
-        if ($payload) {
-            Write-Host "    -PreferOffline：使用本地离线负载 $payload"
-            $pExe = Install-FromPayload -PayloadDir $payload -TrustPayload:([bool]$PackagePath)
-            if ($pExe) {
-                $sshdExe = $pExe; $installed = $true; $installMode = "本地离线包"
-                Write-Ok "安装成功（本地离线包）-> $pExe"
-            } else {
-                Write-Warn "本地离线负载安装未成功，回退常规链路"
-            }
-        } else {
-            Write-Warn "-PreferOffline 已指定，但未找到本地离线负载（脚本目录需含 OpenSSH-Offline-Bundle.zip 或 payload 目录），回退常规链路"
-        }
-    }
-
     if ($installed) {
         Write-Ok "OpenSSH Server 已安装：$sshdExe"
         $svcChk = Get-Service sshd -ErrorAction SilentlyContinue
@@ -1170,26 +1406,73 @@ if ($ClientOnly) {
         $script:NeedsRebootForStaged = $true
     } else {
 
+        # v7.7: 联网快速探测（DNS + TCP 443，DNS/TCP 各 2s）。离线机上
+        # Add-WindowsCapability/DISM 报 0x80240438、winget 0x8A15000F、
+        # GitHub 直接解析失败 —— 必然失败且耗时，提前判定并绕开。
+        # 注意：探测只是启发式（系统代理 / WSUS 环境可能直连不通但更新可用），
+        # 因此只在“确实有本地包可先用”时跳过联网路径；无包/包失败都回到联网链路。
+        $netWU = Test-HostReachable -Name 'www.microsoft.com'
+        $netGH = Test-HostReachable -Name 'github.com'
+        $probeOffline = (-not $netWU.Ok -and -not $netGH.Ok)
+        $offline = $probeOffline
+        Write-Host ("    网络: Windows Update {0} / GitHub {1}" -f (Format-HostReach $netWU), (Format-HostReach $netGH))
+        Log ("net probe: WU dns={0} tcp={1}; GH dns={2} tcp={3}" -f $netWU.Dns, $netWU.Tcp, $netGH.Dns, $netGH.Tcp)
+
+        # v7.7: 离线包只解析/解压一次（原 -PreferOffline 与 2.5 各解压一遍）
+        $payloadInfo = Resolve-OfflinePayload -ExplicitPath $PackagePath
+        if ($payloadInfo) { Write-Host ("    离线包: {0}（{1}）" -f $payloadInfo.Dir, $payloadInfo.Source) }
+        if ($PreferOffline -and -not $payloadInfo) {
+            Write-Warn "-PreferOffline 已指定，但未找到本地离线包，回退常规链路"
+        }
+        if ($offline -and -not $payloadInfo) {
+            Write-Warn "网络探测显示离线，且未找到本地离线包；继续尝试联网安装路径（系统代理/WSUS 环境可能仍可用）"
+            $offline = $false
+        }
+        $payloadTried = $false
+        if ($offline) { Write-Host "    探测到完全离线：优先使用本地离线包（失败再尝试联网）" -ForegroundColor DarkGray }
+
+        # v7.7: 离线（或 -PreferOffline）时先装本地包；成功则整个联网降级链都不再执行
+        if ($payloadInfo -and ($PreferOffline -or $offline)) {
+            Write-Host "    优先使用本地离线负载..."
+            $payloadTried = $true
+            $pExe = Install-FromPayload -PayloadDir $payloadInfo.Dir -PackageTrusted:$payloadInfo.FromPackage `
+                        -TrustPayload:([bool]$PackagePath) -ExtractRoot $payloadInfo.ExtractRoot
+            if ($pExe) {
+                $sshdExe = $pExe; $installed = $true; $installMode = "本地离线包"
+                Write-Ok "安装成功（本地离线包）-> $pExe"
+            } else {
+                Write-Warn "本地离线负载安装未成功，改为继续尝试常规联网链路"
+                $offline = $false
+            }
+        }
+
         # --- 降级 1: Add-WindowsCapability ---
-        if ($script:RebootPending) {
-            Write-Warn "跳过 Add-WindowsCapability（存在待重启标记，大概率失败）"
-        } else {
-            try {
-                Show-Progress2 -Activity "安装 OpenSSH Server" -Status "从 Windows Update 获取组件 ..."
-                if ($cap) { $cap | Add-WindowsCapability -Online -ErrorAction Stop | Out-Null }
-                else { Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop | Out-Null }
-                Stop-Progress2 -Activity "安装 OpenSSH Server"
-                $installed = (Test-Path $sshdExe)
-                if ($installed) { $installMode = "Add-WindowsCapability"; Write-Ok "安装成功（Add-WindowsCapability）" }
-            } catch {
-                Stop-Progress2 -Activity "安装 OpenSSH Server"
-                Write-Warn "Add-WindowsCapability 失败: $($_.Exception.Message)"
-                Log "Add-WindowsCapability failed: $($_.Exception.Message)"
+        if (-not $installed) {
+            if ($script:RebootPending) {
+                Write-Warn "跳过 Add-WindowsCapability（存在待重启标记，大概率失败）"
+            } elseif ($offline -and -not $netWU.Ok) {
+                Write-Warn "跳过 Add-WindowsCapability（Windows Update $(Format-HostReach $netWU)）"
+            } else {
+                try {
+                    Show-Progress2 -Activity "安装 OpenSSH Server" -Status "从 Windows Update 获取组件 ..."
+                    if ($cap) { $cap | Add-WindowsCapability -Online -ErrorAction Stop | Out-Null }
+                    else { Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop | Out-Null }
+                    Stop-Progress2 -Activity "安装 OpenSSH Server"
+                    $installed = (Test-Path $sshdExe)
+                    if ($installed) { $installMode = "Add-WindowsCapability"; Write-Ok "安装成功（Add-WindowsCapability）" }
+                } catch {
+                    Stop-Progress2 -Activity "安装 OpenSSH Server"
+                    $hint = Get-ErrorHint $($_.Exception.Message)
+                    Write-Warn ("Add-WindowsCapability 失败: " + $_.Exception.Message + $(if ($hint) { "（$hint）" } else { '' }))
+                    Log "Add-WindowsCapability failed: $($_.Exception.Message)"
+                }
             }
         }
 
         # --- 降级 2: DISM ---
-        if (-not $installed) {
+        if (-not $installed -and $offline -and -not $netWU.Ok) {
+            Write-Host "    跳过 DISM（Windows Update $(Format-HostReach $netWU)）" -ForegroundColor DarkGray
+        } elseif (-not $installed) {
             try {
                 Write-Host "    尝试 DISM /Add-Capability ..."
                 $d = & dism.exe /Online /Add-Capability /CapabilityName:OpenSSH.Server~~~~0.0.1.0 2>&1
@@ -1204,29 +1487,31 @@ if ($ClientOnly) {
                         Write-Warn "DISM 报告成功，但文件需重启后才落地（暂存完成）"
                         $script:NeedsRebootForStaged = $true
                     }
-                } else { Write-Warn "DISM 返回 $code" }
+                } else {
+                    $codeHex = Format-Win32Code $code
+                    $hint = Get-ErrorHint ("$code $codeHex " + (($d | Out-String)))
+                    Write-Warn ("DISM 返回 $code ($codeHex)" + $(if ($hint) { "：$hint" } else { '' }))
+                }
             } catch { Write-Warn "DISM 调用异常: $($_.Exception.Message)" }
         }
 
         # --- 降级 2.5 (v7): 本地离线负载 ---
         # 全新系统常无外网（或被墙）：WU/DISM 与 winget/GitHub 全链路都会失败，
         # 脚本目录带离线包（OpenSSH-Offline-Bundle.zip / payload 目录）时在此离线完成安装。
-        if (-not $installed -and -not $script:NeedsRebootForStaged) {
-            $payload = Resolve-OfflinePayload -ExplicitPath $PackagePath
-            if ($payload) {
-                Write-Host "    尝试本地离线负载安装（$payload）..."
-                $pExe = Install-FromPayload -PayloadDir $payload -TrustPayload:([bool]$PackagePath)
-                if ($pExe) {
-                    $sshdExe = $pExe; $installed = $true; $installMode = "本地离线包"
-                    Write-Ok "安装成功（本地离线包）-> $pExe"
-                } else {
-                    Write-Warn "本地离线负载安装未成功（继续后续降级）"
-                }
+        if (-not $installed -and -not $script:NeedsRebootForStaged -and -not $payloadTried -and $payloadInfo) {
+            Write-Host "    尝试本地离线负载安装（$($payloadInfo.Dir)）..."
+            $pExe = Install-FromPayload -PayloadDir $payloadInfo.Dir -PackageTrusted:$payloadInfo.FromPackage `
+                        -TrustPayload:([bool]$PackagePath) -ExtractRoot $payloadInfo.ExtractRoot
+            if ($pExe) {
+                $sshdExe = $pExe; $installed = $true; $installMode = "本地离线包"
+                Write-Ok "安装成功（本地离线包）-> $pExe"
+            } else {
+                Write-Warn "本地离线负载安装未成功（继续后续降级）"
             }
         }
 
         # --- 降级 3: winget ---
-        if (-not $installed -and -not $script:NeedsRebootForStaged -and (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
+        if (-not $installed -and -not $script:NeedsRebootForStaged -and -not $offline -and (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
             # v3 修复：真实包 ID 是 Microsoft.OpenSSH.Preview（旧代码写的 .Beta 不存在）
             foreach ($pkgId in @('Microsoft.OpenSSH.Preview', 'Microsoft.OpenSSH.Beta')) {
                 if ($installed) { break }
@@ -1242,14 +1527,20 @@ if ($ClientOnly) {
                         $sshdExe = $afterW
                         $installMode = "winget"; $installed = $true; Write-Ok "安装成功（winget: $pkgId）-> $afterW"
                     } else {
-                        Write-Warn "winget $pkgId 未成功（exit=$wcode）"
+                        $wHex = Format-Win32Code $wcode
+                        $hint = Get-ErrorHint ("$wcode $wHex " + (($w | Out-String)))
+                        Write-Warn ("winget $pkgId 未成功（exit=$wcode $wHex）" + $(if ($hint) { "：$hint" } else { '' }))
                     }
                 } catch { Write-Warn "winget 调用异常: $($_.Exception.Message)" }
             }
         }
 
         # --- 降级 4: GitHub 离线包 ---
-        if (-not $installed -and -not $script:NeedsRebootForStaged) {
+        $ghSkip = ($offline -and -not $netGH.Ok)
+        if (-not $installed -and -not $script:NeedsRebootForStaged -and $ghSkip) {
+            Write-Warn "跳过 GitHub 官方离线包（GitHub $(Format-HostReach $netGH)）"
+        }
+        if (-not $installed -and -not $script:NeedsRebootForStaged -and -not $ghSkip) {
             try {
                 Write-Host "    尝试 GitHub 官方离线包（Win32-OpenSSH-Portable）..."
                 # v3 修复：原代码 tag 'V_9_5_p2_Labs' 是错的（404）。
@@ -1296,8 +1587,17 @@ if ($ClientOnly) {
                         Write-Ok "安装成功（离线包 + 官方 install-sshd.ps1）-> $afterDl"
                     }
                 }
-            } catch { Write-Warn "离线包安装失败: $($_.Exception.Message)" }
+            } catch {
+                $hint = Get-ErrorHint $($_.Exception.Message)
+                Write-Warn ("离线包安装失败: " + $_.Exception.Message + $(if ($hint) { "（$hint）" } else { '' }))
+            }
         }
+    }
+
+    # v7.7: 离线包在联网路径成功时会话内不再使用 —— 清理提前解压的临时目录
+    if ($payloadInfo -and $payloadInfo.ExtractRoot -and (Test-Path -LiteralPath $payloadInfo.ExtractRoot)) {
+        Remove-Item -LiteralPath $payloadInfo.ExtractRoot -Recurse -Force -ErrorAction SilentlyContinue
+        Log "offline payload temp cleaned: $($payloadInfo.ExtractRoot)"
     }
 
     # v3: 暂存待重启的情形单独处理 —— 引导重启并注册自动续跑
@@ -1343,6 +1643,11 @@ if ($ClientOnly) {
 
     if (-not (Test-Path $sshdExe)) {
         Write-Err "OpenSSH Server 安装失败，所有降级路径均未成功。"
+        if ($probeOffline) {
+            Write-Host "  0. 网络探测显示 Windows Update / GitHub 均不可达：如确有离线包请用 -PackagePath 指定" -ForegroundColor DarkYellow
+            Write-Host "       setup-ssh.bat -PackagePath <OpenSSH-Offline-Bundle.zip 路径>" -ForegroundColor DarkGray
+            Write-Host "       或将 OpenSSH-Offline-Bundle.zip 放到脚本同目录；代理/WSUS 环境可忽略此探测" -ForegroundColor DarkGray
+        }
         Write-Err "建议按顺序排查："
         Write-Host "  1. 重启系统后重试（当前 RebootPending=$($script:RebootPending)）" -ForegroundColor DarkGray
         Write-Host "  2. 手动: Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0" -ForegroundColor DarkGray

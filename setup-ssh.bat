@@ -4,7 +4,7 @@ rem  Windows one-click OpenSSH installer (v2)
 rem  Double-click to run - auto-elevates to admin.
 rem  For options, run setup-ssh.ps1 directly.
 rem  e.g.  setup-ssh.bat -AddSshUser      (create ssh/ssh admin account)
-rem  e.g.  setup-ssh.bat -PreferOffline  (use local offline payload first)
+rem  e.g.  setup-ssh.bat -PreferOffline  (force local payload; auto-used when offline)
 rem ============================================
 setlocal
 cd /d "%~dp0"
