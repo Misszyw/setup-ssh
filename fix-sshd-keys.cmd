@@ -8,6 +8,8 @@ rem  "UNPROTECTED PRIVATE KEY FILE" / no hostkeys).
 rem  Double-click; it self-elevates.
 rem ============================================
 setlocal
+rem ---- clear Mark-of-the-Web so PowerShell/SmartScreen do not block our .ps1 ----
+powershell -NoProfile -Command "Get-ChildItem -LiteralPath '%~dp0' -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue" >nul 2>&1
 fltmc >nul 2>&1
 if not errorlevel 1 goto :run
 

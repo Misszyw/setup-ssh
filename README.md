@@ -180,6 +180,11 @@ v7.6 的判定逻辑：
 
 ## 常见问题
 
+**全新 Windows 11 提示「签名有问题 / 未进行数字签名」**
+先分清是哪一类：执行策略（`AllSigned` 或 `RemoteSigned` + 文件带 MOTW）、SmartScreen、UAC「未知发布者」（`.cmd` 无法签名，属正常）、`setup-ssh.ps1` 自己的负载签名闸门、Smart App Control。
+定位与修复：双击 `修复签名问题.cmd`（只读体检），确认后运行 `修复签名问题.cmd -Apply`（清 MOTW + 自签代码签名证书 + 签名 `.ps1`）。
+四个入口已内置递归 `Unblock-File`，从网络/U 盘拷来的包不会再因 MOTW 被拦。自签证书只在本机本用户有效；SAC 开启时自签无效。
+
 **`no hostkeys available -- exiting`**
 全新系统 `C:\ProgramData\ssh` 下没有主机密钥，而 `sshd -t` 在服务首次启动前执行。v6.1+ 会在校验前主动生成三把默认主机密钥；若仍出现，删除 `C:\ProgramData\ssh\ssh_host_*` 后重跑脚本。
 
@@ -250,8 +255,11 @@ v7.6 会自动创建 `Profile=Any` 规则；旧版本请手动补建。
 | `setup-ssh.ps1` | 主脚本（v7.7）。 |
 | `setup-ssh.bat` | 双击入口，自动提权并转发参数。 |
 | `fix-sshd-keys.ps1/.cmd` | 主机密钥 ACL/owner 修复工具（独立版）。 |
-| `setup-ssh.sh` | Linux 端安装脚本（多发行版 + 防火墙后端自动选择）。 |
+| `setup-ssh.sh` | Linux 端安装脚本 v9.0：源自愈与镜像轮换、apt 输出留档、apt/本地 deb/纯 bash 直取 三级降级、banner 级验证。 |
 | `创建SSH账号.cmd` | 账号创建辅助入口（等价于 `setup-ssh.bat -AddSshUser`）。 |
+| `一键部署.cmd` | 离线一键入口（= `setup-ssh.bat -PreferOffline -AddSshUser -SshUserName ssh -SshUserPassword ssh -Port 22`）。 |
+| `Fix-Signature.ps1` / `修复签名问题.cmd` | Windows 11 上「签名/执行策略/Smart App Control」拦截的体检与修复（`-Diagnose` / `-Apply` / `-Rollback`）。 |
+| `CHANGELOG.md` | 各版本「为什么这么改」的实证记录。 |
 | `OpenSSH-Offline-Bundle.zip` | 离线负载，**未纳入仓库**；从 [Releases](https://github.com/Misszyw/setup-ssh/releases) 下载。 |
 
 ---

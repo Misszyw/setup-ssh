@@ -4,10 +4,12 @@ rem  Windows one-click OpenSSH installer (v2)
 rem  Double-click to run - auto-elevates to admin.
 rem  For options, run setup-ssh.ps1 directly.
 rem  e.g.  setup-ssh.bat -AddSshUser      (create ssh/ssh admin account)
-rem  e.g.  setup-ssh.bat -PreferOffline  (force local payload; auto-used when offline)
+rem  e.g.  setup-ssh.bat -PreferOffline  (use local offline payload first)
 rem ============================================
 setlocal
 cd /d "%~dp0"
+rem ---- clear Mark-of-the-Web so PowerShell/SmartScreen do not block our .ps1 ----
+powershell -NoProfile -Command "Get-ChildItem -LiteralPath '%~dp0' -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue" >nul 2>&1
 
 echo ============================================
 echo   OpenSSH Server / Client Setup for Windows
