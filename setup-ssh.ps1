@@ -1,254 +1,52 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-    Windows OpenSSH 一键安装与配置（服务端 + 客户端），v7.7 实测修正版。
+    Windows OpenSSH 一键安装与配置（服务端 + 客户端）。v8.3
 
 .DESCRIPTION
-    === v7.7 修复（2026-10-28，目标机实测 + 3 路对抗性审查加固）===
-    【1】根因：v7.1 起 Install-FromPayload 要求 sshd.exe 具备 Microsoft Authenticode
-        签名。系统 FoD 采集的负载有签名（本仓库内置包即如此），但 GitHub/Win32-OpenSSH
-        便携版二进制本身不签名（NotSigned）；在便携版机器上重新 Build-Bundle 采集的
-        离线包因此被永久拒绝 —— 目标机完全离线时（WU/DISM 报 0x80240438 = DNS 解析
-        失败、winget 源不可用、GitHub 无法解析），整条降级链必然全灭。
-        现改为四级信任 + 命名包边界：负载内 SHA256SUMS（存在则以清单为准）→
-        Microsoft 签名（全部 .exe/.dll）→ 命名包（OpenSSH-Offline-Bundle，未签名
-        告警后继续）→ 其余拒绝；有清单但校验失败（Invalid）一律拒绝，只有显式
-        -PackagePath 可人工绕过。散装 payload / Win64 目录不再自动获得信任，
-        必须用 -PackagePath 指定。
-    【2】离线探测：安装前对 Windows Update / GitHub 分别做 DNS + TCP 443 快速探测
-        （DNS/TCP 各 2s）。完全离线且确有本地包时优先本地包，跳过必然失败的
-        Add-WindowsCapability / DISM / winget / GitHub；无包或包安装失败时回到联网
-        链路（探测只是启发式，代理/WSUS 环境直连不通但更新可能可用），不再直接 exit。
-    【3】错误码解读：0x80240438（DNS/无外网）、0x8024402C/0x80244018（代理/403）、
-        0x800F0954（WSUS/GPO）、0x800F081F（无组件源）、winget 0x8A15000F（源不可用）
-        在失败处直接打印含义与处置方向。
-    【4】离线包只解析/解压一次（原先 -PreferOffline 与常规降级各解压一遍）；
-        安装失败或被拒时清理临时解压目录（原先只在成功路径清理，失败会残留 TEMP）。
-    【5】日志记录负载来源、sshd 版本与 SHA-256，便于跨机比对与事后追溯。
-    【6】安全加固：不执行负载内的 install-sshd.ps1（任意脚本执行面），统一用 sc.exe
-        注册/修正服务；拒绝符号链接/junction；逐文件复制兼容含 [ ] 的路径；清单
-        拒绝绝对路径与 .. 穿越。
+    正常流程 8 步：
+      1 环境预检（系统 / 待重启标记 / sshd 现状）
+      2 安装 OpenSSH Server
+        降级链：Add-WindowsCapability -> DISM -> 本地离线包 -> winget -> GitHub
+      3 配置 sshd（主机密钥、sshd_config、SYSTEM 可读 ACL 规范化、sshd -t 校验）
+      4 防火墙放行（TCP + 云安全组提示）
+      5 登录账号（专用 SSH 账号 / 建号 / 启用 Administrator / 跳过）
+      6 默认 Shell + 启动 sshd（启动失败时自动取证诊断）
+      7 客户端配置（密钥对 + ssh-agent）
+      8 验证并输出连接信息（端口 + TCP + 真实密钥登录自检）
+    -Preflight / -Uninstall 为 2 步；-ClientOnly 为 4 步。
 
-    === v7.6 修复（2026-10-20，4 路对抗性审查后的加固；本机只读实测验证）===
-    【1】多活动网络必须【全部】覆盖：v7.5 用「任一活动 Profile 命中」判定，双网卡
-        （如 Private + Public）时 Private-only 旧规则仍会被误判已放行，原故障复现。
-        现按 Profile 位掩码（Domain=1/Private=2/Public=4/Any=0）要求覆盖全部活动档。
-    【2】作用域校验：除端口/Profile 外，还校验 Program（须匹配实际 sshd.exe）、
-        Service（Any/sshd）、InterfaceType（Any）、LocalAddress/RemoteAddress（Any）、
-        Authentication（NotRequired/Any）；避免「22/TCP Allow 但限程序/限网段/IPsec」
-        被误判为已覆盖。
-    【3】改读 ActiveStore：默认查询是 PersistentStore，看不到 GPO 下发的 Block 规则
-        与策略；现在规则/配置查询统一 -PolicyStore ActiveStore，建规则后也回读
-        ActiveStore 验证真实生效。
-    【4】策略失败不报成功：AllowInboundRules=False（阻止所有传入连接）、
-        AllowLocalFirewallRules=False（本地规则被策略禁止）且需新建规则、
-        存在命中端口的 Block 规则（Block 优先）→ Write-Err，不再打印「已放行」。
-    【5】端口范围/数组匹配：LocalPort 支持 "22"、"8000-8100"、"Any"、"{...}" 形式。
-    【6】性能：批量 Get-NetFirewallPortFilter -All 建 InstanceID 哈希（实测 605 条
-        ~0.1s），失败时逐条回退；慢速路径先筛 Profile/端口再做作用域检查。
-    【7】创建后用 -PassThru 拿到确切规则再回读，避免同名旧规则干扰；
-        无活动网络时复用已有 Any 规则，不再每次重跑堆积同名规则。
-    【8】AllowInboundRules/AllowLocalFirewallRules 只检查活动网络档，避免噪音。
+    v8.2 新增一键入口「一键部署.cmd」（等价于 -PreferOffline -AddSshUser -Port 22），
+    双击一次完成三件事：用本地离线包装服务端（不碰 Windows Update）、建专用 ssh 账号、
+    放行 22/tcp。setup-ssh.bat 的无参行为保持原样，两者互不影响。
 
-    === v7.5 修复（2026-10-20，目标机实测：防火墙「已放行」误判导致 22 被拦）===
-    【1】判定补上 Profile 覆盖检查：原逻辑只比对 Direction/Action/Enabled/
-        Protocol/LocalPort，把一条 Private-only 的旧规则（实测为
-        "OpenSSH SSH Server Preview (sshd)"）当成已覆盖；而活动网络是 Public，
-        实际 22 被静默丢弃 —— 现象是 ARP 通、ping 和全端口都不通，只能关防火墙。
-        现要求规则 Profile=Any 或包含任一活动网络类别（DomainAuthenticated→Domain）。
-    【2】慢速路径改为保留规则对象再取端口过滤器（原写法管道后 $_ 只剩过滤器，
-        拿不到 Profile）。
-    【3】新增生效性检查：AllowInboundRules=False（阻止所有传入连接）告警；
-        启用中的入站 Block 规则告警（Windows 防火墙 Block 优先于 Allow）。
-    【4】创建后回读校验 Profile/LocalPort/Enabled，并打印活动网络类别。
-    【5】活动网络含 Public 时给出提示（规则用 Profile=Any 放行）。
+    必须知道的四条平台事实（脚本里所有"奇怪"的写法都源于它们）：
+      1) sshd 服务以 SYSTEM 运行，而 sshd -t / sshd -d 以管理员运行 —— 两者对主机私钥的
+         白名单不同。主机私钥的 ACL 只能含 {SYSTEM, Administrators}，且文件 owner 也必须
+         是其中之一；否则 SYSTEM 身份加载私钥时报
+         "UNPROTECTED PRIVATE KEY FILE ... too open"，表现为
+         「管理员 sshd -t 通过、服务却在 SCM 7034 秒退」。
+      2) Windows 的 SYSTEM 不像 Linux root 那样绕过文件 ACL。authorized_keys 与 .ssh
+         目录必须给 SYSTEM + Administrators 读权限，否则认证报
+         "Permission denied (publickey)"（密码登录不读文件，所以只有密钥路径暴露问题）。
+      3) 不要使用 Match Group administrators 块。实测：该块匹配到用户时鉴权子进程立即
+         访问冲突崩溃（0xc0000005），客户端表现为 "Connection reset by peer"。统一走
+         用户级 ~/.ssh/authorized_keys。
+         注意 StrictModes no 绕不过第 2 条，它不是常规 StrictModes 检查。
+      4) sshd 的家目录跟随注册表 ProfileList\<SID>\ProfileImagePath。若 C:\Users\<user>
+         目录被事先创建过，Windows 会改注册 <user>.<COMPUTERNAME> 临时 profile，公钥就
+         写到别的路径去了 —— 所以必须「先 LoadUserProfile，后写任何文件」。
+      5) 修 ACL 不要用 `icacls /remove` 逐条摘：对**不可解析的 SID**（异机/域/已删账号）
+         它恒 exit 1332 且摘不掉，而那正是"拷贝来的主机密钥"这个本源场景。
+         另外 `/inheritance:r` 会把继承 ACE **复制成显式条目**留着。
+         要“只留指定 SID”就用 .NET：SetAccessRuleProtection($true,$false) + AddAccessRule。
 
-    === v7.4 修复（2026-10-16，本机实证复现：主机密钥 ACL/owner 的"服务必挂"根因）===
-    【1】根因（本机 15:44-15:46 用 SYSTEM 身份探针逐步实证）：sshd 对主机私钥的
-        UNPROTECTED PRIVATE KEY FILE 检查有两条硬性要求：
-        a) ACL 只能含 {SYSTEM, Administrators} —— ssh-keygen 以管理员账号运行会残留
-           创建者用户 ACE，服务以 SYSTEM 运行时即属 "others" → "too open"；
-        b) 文件 OWNER 也必须是 SYSTEM 或 Administrators —— 实证：ACL 清干净但 owner
-           仍是创建者用户时依旧被拒，/setowner 后立即通过。
-        管理员跑 sshd -t 时白名单含当前用户所以能过 —— 完整解释「sshd -t 过、
-        服务起不来(SCM 7034)」。一切由脚本现场生成主机密钥的机器都会命中此坑
-        （此前反复出现的「全新系统经常失败」极可能主要就是它）。
-    【2】修复：主机私钥强制规范化 —— 断继承 + 摘掉白名单外全部 ACE（含创建者用户 /
-        Users / Authenticated Users）+ 授予 SYSTEM:F 与 Administrators:F +
-        /setowner Administrators。达标机器为无操作；第 3 步与第 6 步各幂等执行。
+    版本历史、每个坑的实证过程见同目录 CHANGELOG.md（改脚本前请先读）。
 
-    === v7.3 修复（2026-10-16，目标机实测反馈：SCM 7034「服务意外停止」无声退出）===
-    【1】启动失败时新增两级决定性诊断（服务秒退且无事件日志时唯一的信息来源）：
-        探针 1：管理员上下文前台运行 `sshd -d -e` 3 秒并捕获输出；
-        探针 2：若探针 1 正常，再通过一次性计划任务以 SYSTEM（服务的真实身份）
-                运行同一探针，输出到 ProgramData\ssh\probe-system.txt ——
-                覆盖「管理员能跑、SYSTEM 跑不了」的权限/上下文类故障。
-        两级都正常才判定为服务层拦截（安全软件/策略）；另打印 `sc qc sshd`。
-    【2】修 v7.2 引入的瑕疵：Ensure-SshDataAcls 返回值泄漏到控制台（步骤 3/6 出现多余的 0）。
-
-    === v7.2 修复（2026-10-16，目标机实测反馈：sshd 服务启动失败专项）===
-    【1】第 6 步启动失败时自动收集诊断：服务控制管理器(SCM)事件、OpenSSH/Operational
-        日志、Application 崩溃记录、sshd.log 末尾，并自动重试一次启动；
-        RebootPending 时给出「先重启再重跑」的明确提示。此前失败只能靠人工翻事件日志。
-    【2】新增 Ensure-SshDataAcls（第 3、6 步调用）：数据目录 / sshd_config / 主机密钥
-        对 SYSTEM 与 Administrators 的可读性自动检查并补齐（仅缺时补，幂等）。
-        sshd 服务以 SYSTEM 运行；从其它机器拷贝的密钥常缺 SYSTEM ACL ——
-        典型症状正是「sshd -t 以管理员身份通过、服务却启动失败」。
-    【3】启动前端口占用预检：端口被其它进程占用时点名 PID/进程名（sshd 绑定失败
-        同样表现为服务起不来）。
-
-    === v7.1 修复（2026-10-16 对抗性审查后的加固；三路独立审查 + 本机双宿主复现）===
-    【1】修复 v7 引入的命令注入/`%` 二次展开面：New-EmptyPassphraseKey 首选路径
-        从「cmd.exe /c 拼命令行」改为「Start-Process 直拉 ssh-keygen」（不经 shell）。
-        实测复现：cmd 对路径/注释里的 % 会再展开一次（%USERNAME% 等被替换；若某环境
-        变量值含 " 与 & 即可越出引号执行命令——审查用 marker 文件双宿主复现成功）。
-        Start-Process 只做 CRT 参数解析：% 保持字面、& | ^ 无解析；并拒绝含 " 的
-        路径/注释（真实输入不可能出现）。三个写法回退与 cipher 校验保留。
-    【2】生成校验升级：每次尝试要求「退出码=0 + 私钥 cipher=none + .pub 已存在」
-        三项全过（原实现 .pub 写入失败可被静默吞掉，私钥被锁场景会假报成功）。
-    【3】主机密钥自愈扩展：加密的旧式 PEM（Proc-Type: 4,ENCRYPTED / DEK-Info）
-        同样被 sshd 拒载，现一并识别并改名重生成；未加密 PEM 仍保守跳过。
-    【4】自愈改名加随机后缀（同秒重入撞名时 Rename-Item 会抛错并走到兜底删除）。
-    【5】离线负载加固：自动探测到的负载先校验 sshd.exe 的 Microsoft Authenticode
-        签名（显式 -PackagePath 视为已人工确认）；注册后复核 sshd 服务、补建
-        ssh-agent 服务、成功后清理临时解压目录；sc.exe 改免内嵌引号写法；
-        zip 内含多架构时优先 Win64；-PackagePath 无效时明确告警。
-    【6】-PreferOffline 不再抢先于「组件已暂存待重启（InstallPending）」的处置。
-    【7】-ClientOnly 不再绕过 -Uninstall 的管理员门禁；卸载流程复核删除结果，
-        不再无条件打印成功。
-    【8】-RebootNow 注册的续跑任务现在原样透传本次参数（原实现只带
-        -ResumeAfterReboot，-Port/-AddSshUser 等重启后全部丢失）。
-    【9】-AddSshUser 弱口令告警不再把口令明文写进日志文件（审查确认日志会落盘）。
-    【10】步骤计数优先级修正：预检/卸载 2 步优先于客户端模式的 4 步判定。
-
-    === v7 修复（2026-10-16，全新系统安装失败专项；在本机 28120 上双宿主实测）===
-    【1】修复「空口令」密钥生成的宿主差异 —— v6.1 新增的主机密钥补齐用了
-        ssh-keygen -N '""'，该写法在 Windows PowerShell 5.1 下是空口令，
-        但在 PowerShell 7 下会把两个引号字符本身当口令、生成 AES 加密的密钥：
-        sshd 无法加载主机密钥（sshd -t 报 "no hostkeys available -- exiting"），
-        全新系统安装必挂在第 4 步 —— 因为 .bat 走 5.1 所以时灵时不灵。
-        用户密钥（第 8 步）同理会生成带口令私钥，ssh-add / 密钥自检全挂。
-        另一种写法 -N '' 在 5.1 下同样错（空串被吞、下一个参数 -q 被当成口令）。
-        现统一走 New-EmptyPassphraseKey()：生成后解析私钥头部校验，失败自动换
-        写法重试（三种写法全败才报错）。
-        注：v7.1 修复了该函数首选路径 cmd.exe 拼行带来的 % 二次展开/注入面（见 v7.1【1】）。
-    【2】主机密钥自愈：已存在但带口令的主机密钥（旧版正是在 pwsh7 下生成的）
-        会被原「存在即跳过」逻辑永远跳过、永远装不好 —— 现在检测到
-        cipher≠none 时改名保留（.broken-<时间戳>）并重新生成；正常密钥不动。
-    【3】新增本地离线负载降级路径（全新系统常无外网/被墙：WU/DISM 与
-        winget/GitHub 全链路都会失败）：脚本目录（或上级目录）放
-        OpenSSH-Offline-Bundle.zip / 解出的 payload 目录即可离线完成安装，
-        插在 DISM 之后、winget 之前；-PreferOffline 供无网机器直接走离线安装；
-        -PackagePath 可显式指定离线包（zip 或目录）。
-    【4】用户私钥带口令检测：旧版 pwsh7 下生成的现有 id_ed25519/id_rsa 会被
-        检出并给出处置指引（不自动重建 —— 该公钥可能已授权到其它服务器，
-        重建会更换身份）。
-    【5】GitHub 离线包解压改到唯一临时目录（原实现扫 TEMP 里所有
-        OpenSSH-Win64*，可能命中历史残留目录）。
-    【6】PS5.1 下对联网路径补 TLS1.2（老系统 .NET 默认协议可能不含 TLS1.2，
-        GitHub API / 下载会直接失败）。
-    【7】步骤计数修正：正常运行实为 8 步（原显示 x/9）、预检/卸载 2 步、
-        客户端模式 4 步。
-
-    === v6 修复（专用 SSH 账号 + 若干稳健性修复）===
-    【1】新增 -AddSshUser：一键创建专用 SSH 登录账号（默认 ssh/ssh，自动加入
-        Administrators）。幂等：账号已存在则启用 + 重置密码 + 确认管理员成员。
-        可用 -SshUserName / -SshUserPassword 覆盖默认值。
-    【2】修复 authorized_keys 的两个顺序缺陷（v5 起就存在，都会让第 9 步密钥自检必挂）
-        a) 第 4 步写 keys 时账号还没创建（第 6 步才建），$script:UserReady 为空
-           → -CreateUser / -AddSshUser 的新账号永远拿不到 authorized_keys；
-        b) 密钥对到第 8 步才生成 → 全新机器首次运行，第 4 步公钥还不存在，
-           整段写入被静默跳过（老机器有现成密钥所以没暴露）。
-        现提取 Add-PublicKeyToUser()：账号创建后立即补写，并在第 8 步密钥就绪后
-        为相关用户统一补写（幂等）。
-    【3】创建带密码账号后自动检查 sshd_config：若 PasswordAuthentication no
-        则改回 yes（原文件备份 .bak-pwauth 并明确警告），否则新账号从设计上就无法登录。
-    【4】弱密码被本机密码策略拒绝时，错误信息附带 net accounts 排查与放宽指引。
-    【5】防火墙「快速路径」修复顺序依赖：原逻辑只看第一条命中的规则，
-        内置规则与自定义规则并存时结果取决于枚举顺序，可能误判或退化到慢速全量比对；
-        且仍会枚举全部入站规则。现改为按规则名定向查询（不再全量枚举），
-        采用「任一命中规则覆盖当前端口即放行」语义。
-    【6】管理员组按 SID S-1-5-32-544 解析，避免非中英文系统组名本地化导致加组失败。
-    【7】修复「新账号公钥登录必然失败」的真正根因（2026-10-12 本机实测定位，两轮定位）
-        症状：账号/密码登录全正常，唯独公钥报 "Permission denied (publickey)"（密码
-        登录不读文件，所以只有密钥路径暴露问题）。真机链条：
-          写公钥时预建了 C:\Users\<user> 目录 → 该账号首次 profiling 时 Windows 认为
-          该目录不是有效 profile，改用 C:\Users\<user>.<COMPUTERNAME> 注册为【临时
-          profile】（注册表 ProfileList\<SID>\ProfileImagePath，实测 Flags=1）→ sshd 的
-          home 与 authorized_keys 查找路径都跟随 ProfileImagePath（session 内
-          $env:USERPROFILE 实测 = C:\Users\<user>.<COMPUTERNAME>）→ 写在规范路径的
-          公钥永远读不到。
-        修复（三处配合）：
-          a) 账号创建后立即 Initialize-UserProfile（LogonUser+LoadUserProfile）预建
-             标准 profile —— 必须赶在任何目录被预建之前，profile 才会落在规范路径；
-          b) Add-PublicKeyToUser 按 ProfileImagePath 解析家目录写公钥 —— 历史账号即使
-             profile 已被注册到带 <计算机名> 后缀的路径也能正确工作；
-          c) 未注册 profile 时双路径兜底写入。
-    【8】Add-PublicKeyToUser 内文件写入补 -ErrorAction Stop
-        ErrorActionPreference=Continue 下非终止错误会被吞掉、函数假报成功（实测踩到）。
-    【9】v6.1: 全新安装「缺主机密钥」死锁修复（2026-10-12 目标机实测踩中）
-        全新机器 C:\ProgramData\ssh 下还没有任何主机密钥时，第 4 步的
-        sshd -t 语法校验会报 "no hostkeys available -- exiting"（退出 1），
-        脚本在校验处直接中止 —— 而主机密钥本应在第 7 步服务首次启动时自动生成，
-        「先校验、后起服务」的顺序让首次安装必挂。现于校验前主动补齐
-        rsa/ecdsa/ed25519 三把默认主机密钥（幂等，已存在即跳过）。
-        注：v7 修正了该补齐流程的空口令写法（见 v7【1】）—— 原 -N '""' 写法
-        在 PowerShell 7 下会把密钥加密，反成新的全新安装必挂点。
-
-    === v5 修复（在 v4 可用基础上复核脚本自身逻辑，全部有实测依据）===
-    【1】安装位置不再写死 System32\OpenSSH
-        新增 Get-SshdExePath()：依次从「服务注册的 ImagePath」→ System32 →
-        Program Files\OpenSSH → ProgramData\OpenSSH 解析实际生效的 sshd.exe。
-        原逻辑只认 System32，导致：明明装好且服务在跑，脚本仍判定「未安装」，
-        重复折腾甚至误报「需要重启」；winget / 离线包装到 Program Files 后
-        也用 System32 的路径判成败 → 永远 False。
-    【2】安装判定以「磁盘上是否真有可用 sshd.exe」为准，而非 capability 状态
-        本机实例：sshd 装在 Program Files 且正常运行，但 capability 因 CBS 卡死
-        永远停在 InstallPending，旧逻辑据此误报「需要重启」并拒绝继续。
-    【3】新增真实密钥登录自检（步骤 9）—— 全脚本最有价值的一步
-        TCP 通不等于能登录。本机曾出现 TCP 全绿、公钥鉴权却全挂（根因是
-        authorized_keys 缺 SYSTEM/Administrators 读权限）。有了自检，这类问题
-        会在安装当场暴露并直接给出修法，而不是留到用户第一次连接时才炸。
-    【4】写完 sshd_config 立刻 sshd -t 校验语法（本机排查时正是靠它定位问题）
-    【5】修复 ssh-add 参数错误
-        原代码传的是「公钥文件的内容」，而 ssh-add 需要「私钥文件的路径」。
-        参数类型都不对且输出被吞，一直静默失败 —— 实测 ssh-add -l 永远为空。
-    【6】防火墙检测性能：原写法对每条入站规则都调一次 Get-NetFirewallPortFilter
-        （N+1 查询），本机实测耗时 21 秒。改为先按规则名精确匹配，命中即秒回。
-    【7】sshd_config 备份只保留最近 3 份，避免反复运行堆满目录。
-
-    === v4 关键修复 ===
-    【1】authorized_keys 的 ACL 必须含 SYSTEM + Administrators
-        sshd 的鉴权子进程以特权身份读取 authorized_keys，但 Windows 的 SYSTEM
-        并不像 Linux root 那样绕过文件 ACL。若 authorized_keys 或 .ssh 目录的 ACL
-        只授予用户本人（很多教程的写法），sshd 根本读不到文件，表现为
-        "Permission denied (publickey)" —— 即使密钥明明写在文件里。
-        正确 ACL：用户本人 + SYSTEM(S-1-5-18) + Administrators(S-1-5-32-544)。
-        注意 StrictModes no 无法绕过这一条（它不是常规的 StrictModes 检查）。
-    【2】不要用 Match Group administrators 块
-        本机实测：只要该块匹配到用户，鉴权子进程立即访问冲突崩溃
-        （事件日志 Application Error 1000，异常码 0xc0000005），客户端表现为
-        "Connection reset by peer"。OpenSSH 9.5.6.2（OS 组件）与 10.0p2
-        （官方独立版）均复现，非构建特有。故统一使用用户级 authorized_keys。
-        若检测到旧配置里残留该块，会自动注释掉。
-    【3】.ssh 目录 ACL 不能只给用户
-        目录只给用户时，特权子进程连目录都无法穿越，同样读不到密钥文件。
-
-    === v2/v3 累积的修复 ===
-      1) 账号检测：v1 用 Get-LocalUser 的 PasswordRequired 判断可用账号，
-         而微软账号（MSA）该属性恒为 False，v1 会误判「无可用账号」并直接 exit 1。
-         现改用 Get-LocalUser 的 Enabled + net user 解析，并支持 -SkipAccount。
-      2) 检测 Component Based Servicing RebootPending（存在时 Add-WindowsCapability
-         会失败并报 0x800f0954 / 0x800f081f）。
-      3) 识别 InstallPending 状态：组件已下载暂存、只差重启落地，不是失败。
-      4) 四级安装降级链：Add-WindowsCapability -> DISM -> winget -> GitHub 离线包。
-         winget 正确包 ID 是 Microsoft.OpenSSH.Preview（不是 .Beta）；
-         GitHub 资产 tag 形如 10.0.0.0p2-Preview，资产名 OpenSSH-Win64.zip。
-      5) 修复 SecureString BSTR 内存泄漏（PtrToStringAuto 后未 FreeBSTR）。
-      6) 新增 -ClientOnly / -SkipAccount / -Uninstall / -NoKeygen。
-      7) 全程写日志到 %TEMP%，失败时保留现场。
-      8) 新增 ssh-agent 客户端服务配置与密钥对生成。
-      9) 修复 bat 提权时未转发 %* 导致 -RebootNow 等参数被静默丢弃的问题。
+      6) 内置防火墙规则 OpenSSH-Server-In-TCP 只对 Private 配置档生效（本机实测
+         Profile=Private，而活动网络是 Public）。活动网络是公用/域时，22 端口
+         看起来已放行、实际连不通 —— 所以要真正开放 22，必须自建 Profile=Any 的规则，
+         不能拿内置规则的存在当放行证据。
 
 .PARAMETER Port
     sshd 监听端口，默认 22。
@@ -301,13 +99,12 @@
     重启登录后自动继续完成剩余配置。
 
 .PARAMETER ResumeAfterReboot
-    内部参数：由 RebootNow 注册的计划任务调用，用于重启后自动续跑。
-    一般不需要手动指定。
+    内部参数：由 RebootNow 注册的计划任务调用，用于重启后自动续跑。一般不需要手动指定。
 
 .PARAMETER PreferOffline
-    强制优先使用脚本目录里的命名离线包（OpenSSH-Offline-Bundle.zip 或同名解出
-    目录）。v7.7 起目标机完全离线时会自动这样做，一般无需手动指定。
-    散装 payload 目录请用 -PackagePath 显式指定。未找到离线包时自动回退常规链路。
+    跳过联网路径（Add-WindowsCapability / DISM），优先用脚本目录里的离线包
+    （OpenSSH-Offline-Bundle.zip 或解出的 payload 目录）完成服务端安装。
+    无外网/被墙机器建议直接用它。未找到离线包时自动回退常规链路。
 
 .PARAMETER PackagePath
     显式指定离线包路径（zip 或含 sshd.exe 的目录），优先于目录自动探测。
@@ -323,6 +120,10 @@
     .\setup-ssh.ps1 -ClientOnly
     .\setup-ssh.ps1 -RebootNow
     .\setup-ssh.ps1 -Uninstall
+
+.NOTES
+    日志：%TEMP%\setup-ssh-<时间戳>.log（每步都记，时间戳可定位卡点）。
+    退出码：0 成功 / 1 失败 / 2 参数错误 / 4 需要重启（组件已暂存）。
 #>
 [CmdletBinding()]
 param(
@@ -360,8 +161,16 @@ $script:TotalSteps     = if ($Preflight -or $Uninstall) { 2 } elseif ($ClientOnl
 $script:StepNum        = 0
 $script:StepTimer      = $null
 $script:LogPath        = Join-Path $env:TEMP ("setup-ssh-{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+# v8.1: 口令是否已在"连接信息"里打印过，避免结尾重复打印同一个口令。
+$script:VerifyFailed   = $false    # 第 8 步自检失败时置位 -> 退出码非 0，不再一味 exit 0
+$script:AppliedMarker = Join-Path $env:ProgramData 'setup-ssh\applied.sig'   # v8.1: 服务已加载哪个版本的配置
+$script:PasswordShown = $false
+# v8.3: 离线负载候选被拒的原因（Resolve-OfflinePayload 写入，第 2 步打印给用户）
+$script:PayloadRejects = @()
 
-function Write-Step { param($m) Write-Host "[*] $m" -ForegroundColor Cyan; Log $m }
+#region ===== 函数 =====
+
+# --- 输出与日志 ---
 function Write-Ok   { param($m) Write-Host "[+] $m" -ForegroundColor Green; Log $m }
 function Write-Warn { param($m) Write-Host "[!] $m" -ForegroundColor Yellow; Log "WARN: $m" }
 function Write-Err  { param($m) Write-Host "[x] $m" -ForegroundColor Red;   Log "ERROR: $m" }
@@ -394,100 +203,6 @@ function Get-SshdExePath {
     return $null
 }
 
-# v7.6: 防火墙「有效覆盖」判定（v7.5 基础上按 4 路对抗性审查加固）
-# 三类盲区：① 多活动网络只要求「任一」命中（Private+Public 时原 bug 复现）；
-# ② 只看端口/Profile，忽略 Program/Service/RemoteAddress/Authentication 作用域；
-# ③ 默认查 PersistentStore，看不到 GPO 下发的 Block/策略。
-# Profile 位掩码：Domain=1 / Private=2 / Public=4 / Any=0（[int]$Rule.Profile）。
-function Get-FirewallProfileBit {
-    param([string]$Name)
-    $m = @{ 'Domain' = 1; 'Private' = 2; 'Public' = 4 }
-    if ($m.ContainsKey($Name)) { return $m[$Name] }
-    return 0
-}
-
-function Get-EffectiveFirewallProfile {
-    $map = @{ 'DomainAuthenticated' = 'Domain'; 'Private' = 'Private'; 'Public' = 'Public' }
-    return @(Get-NetConnectionProfile -ErrorAction SilentlyContinue |
-             ForEach-Object { $map[[string]$_.NetworkCategory] } |
-             Where-Object { $_ } | Sort-Object -Unique)
-}
-
-function Test-FirewallRuleCoversProfiles {
-    param($Rule, [string[]]$ActiveProfiles)
-    if (-not $Rule) { return $false }
-    $ruleBits = [int]$Rule.Profile
-    if ($ruleBits -eq 0) { return $true }
-    if (-not $ActiveProfiles -or $ActiveProfiles.Count -eq 0) { return $false }
-    $activeBits = 0
-    foreach ($a in $ActiveProfiles) { $activeBits = $activeBits -bor (Get-FirewallProfileBit $a) }
-    if ($activeBits -eq 0) { return $false }
-    # v7.6: 必须覆盖全部活动档；只覆盖部分（如仅 Private）不算
-    return (($ruleBits -band $activeBits) -eq $activeBits)
-}
-
-function Test-FirewallPortInFilter {
-    param($LocalPort, [int]$Port)
-    foreach ($raw in @($LocalPort)) {
-        $s = ([string]$raw).Trim().Trim('{', '}', '"')
-        foreach ($tok in ($s -split ',')) {
-            $t = $tok.Trim()
-            if ($t -eq 'Any') { return $true }
-            if ($t -match '^(\d+)$' -and [int]$Matches[1] -eq $Port) { return $true }
-            if ($t -match '^(\d+)\s*-\s*(\d+)$' -and $Port -ge [int]$Matches[1] -and $Port -le [int]$Matches[2]) { return $true }
-        }
-    }
-    return $false
-}
-
-function Get-FirewallPortFilterMap {
-    # 批量取端口过滤器（避免逐规则 N+1 查询）；非管理员/失败时返回 $null 走逐条回退
-    try {
-        $map = @{}
-        foreach ($f in @(Get-NetFirewallPortFilter -All -ErrorAction Stop)) { $map[$f.InstanceID] = $f }
-        return $map
-    } catch { return $null }
-}
-
-function Get-RulePortFilter {
-    param($Rule, $PortFilterMap)
-    if ($PortFilterMap -and $PortFilterMap.ContainsKey($Rule.InstanceID)) { return $PortFilterMap[$Rule.InstanceID] }
-    return ($Rule | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue)
-}
-
-function Test-FirewallRuleUnrestricted {
-    param($Rule, [string]$SshdExe)
-    $app = $Rule | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue
-    if ($app -and $app.Program -and $app.Program -ne 'Any') {
-        $p = [Environment]::ExpandEnvironmentVariables([string]$app.Program)
-        if (-not $SshdExe -or ($p.Trim() -ne $SshdExe.Trim())) { return $false }
-    }
-    $svc = $Rule | Get-NetFirewallServiceFilter -ErrorAction SilentlyContinue
-    if ($svc -and $svc.Service -and $svc.Service -ne 'Any' -and $svc.Service -ne 'sshd') { return $false }
-    $it = $Rule | Get-NetFirewallInterfaceTypeFilter -ErrorAction SilentlyContinue
-    if ($it -and $it.InterfaceType -and $it.InterfaceType -ne 'Any') { return $false }
-    $af = $Rule | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue
-    if ($af) {
-        if ($af.LocalAddress  -and -not (@($af.LocalAddress)  -contains 'Any')) { return $false }
-        if ($af.RemoteAddress -and -not (@($af.RemoteAddress) -contains 'Any')) { return $false }
-    }
-    $sf = $Rule | Get-NetFirewallSecurityFilter -ErrorAction SilentlyContinue
-    if ($sf -and $sf.Authentication -and $sf.Authentication -notin @('NotRequired', 'Any')) { return $false }
-    return $true
-}
-
-function Get-BlockingFirewallRule {
-    param([int]$Port, [string[]]$ActiveProfiles, $PortFilterMap)
-    return @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Action Block -Enabled True -ErrorAction SilentlyContinue |
-             ForEach-Object {
-                 $r = $_
-                 if (-not (Test-FirewallRuleCoversProfiles -Rule $r -ActiveProfiles $ActiveProfiles)) { return }
-                 $pf = Get-RulePortFilter -Rule $r -PortFilterMap $PortFilterMap
-                 if ($pf -and @('TCP', 'Any') -contains $pf.Protocol -and
-                     (Test-FirewallPortInFilter -LocalPort $pf.LocalPort -Port $Port)) { $r }
-             })
-}
-
 # v5: sshd_config 备份保留最近 N 份，避免反复运行把目录堆满
 function Remove-OldBackup {
     param([string]$BasePath, [int]$Keep = 3)
@@ -507,8 +222,10 @@ function Get-SshKeygenPath {
     return 'ssh-keygen.exe'
 }
 
-# v7: 读取 OpenSSH 私钥头部 cipher 字段；'none' = 无口令，其余（如 aes256-ctr）= 带口令。
-# 非 OPENSSH 新格式（PEM 等）或解析失败返回 $null —— 调用方应保守处理。
+# v7: 读取 OpenSSH 私钥头部 cipher 字段。
+# 返回：'none' = 无口令；其余（如 aes256-ctr）= 带口令；
+#       'unreadable' = 因权限读不到（ACL 问题，不能当成“密钥坏了”）；
+#       $null = 非 OPENSSH 新格式（PEM 等）或解析失败，调用方应保守处理。
 function Get-PrivateKeyCipher {
     param([string]$Path)
     try {
@@ -520,7 +237,9 @@ function Get-PrivateKeyCipher {
         $len = [System.BitConverter]::ToUInt32(@($b[18], $b[17], $b[16], $b[15]), 0)
         if ($len -lt 1 -or ($len + 19) -gt $b.Length) { return $null }
         return [Text.Encoding]::ASCII.GetString($b, 19, $len)
-    } catch { return $null }
+    } catch [System.UnauthorizedAccessException] { return 'unreadable' }
+    catch [System.IO.IOException] { return 'unreadable' }
+    catch { return $null }
 }
 
 # v7.1: 识别「加密的旧式 PEM 私钥」（Proc-Type: 4,ENCRYPTED / DEK-Info 头）。
@@ -534,18 +253,125 @@ function Test-PrivateKeyEncryptedPem {
     } catch { return $false }
 }
 
-# v7.2: 确保 sshd 数据目录 / sshd_config / 主机密钥的 SYSTEM 可读性。
-# v7.4: 主机私钥升级为「强制规范化」——见文件头 v7.4【1】：
-#   sshd 对私钥有 UNPROTECTED PRIVATE KEY FILE 检查，两条硬性要求（本机 15:44/15:46 实证）：
-#   a) ACL 只能含 {SYSTEM, Administrators}（创建者用户/Users/Authenticated Users 等
-#      任何白名单外条目 → "too open"；管理员跑 sshd -t 时白名单含当前用户所以能过）；
-#   b) 文件 OWNER 也必须是 SYSTEM 或 Administrators（本机实证：ACL 干净但 owner 为
-#      创建者用户时仍被拒；/setowner 后立即通过）。
-#   修复：断继承 + 摘掉白名单外全部 ACE + 授予 SYSTEM:F/Administrators:F + /setowner Administrators。
-#   健康机器（已达标）为无操作；幂等。返回补齐/规范化的文件数。
+# v8.1: 用 .NET 精确重建 DACL —— 断继承、不保留副本、只留指定 SID，一次成形。
+# 为何不用 icacls（均为实测结论）：
+#   1) 对孤儿 SID（异机/域/已删账号）`/remove:g|:d "*SID"` 恒 exit 1332，搞不掉；
+#      而那正是“从别的机器拷贝主机密钥”这个本源场景。
+#   2) `/reset` 会恢复继承，紧跟 `/inheritance:r` 又把继承 ACE **复制成显式条目**留着
+#      （实测：终态仍含创建者用户 ACE → sshd 依旧报 too open）。
+# SetAccessRuleProtection($true,$false) 才是真正的“断继承且不保留”，不会有残留。
+function Set-AclExact {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string[]]$SidList,
+        [string]$Rights = 'FullControl',
+        [switch]$IsDir
+    )
+    try {
+        $acl = if ($IsDir) { New-Object System.Security.AccessControl.DirectorySecurity }
+               else        { New-Object System.Security.AccessControl.FileSecurity }
+        $acl.SetAccessRuleProtection($true, $false)
+        $inherit = if ($IsDir) { 'ContainerInherit, ObjectInherit' } else { 'None' }
+        foreach ($sid in $SidList) {
+            $id = New-Object System.Security.Principal.SecurityIdentifier($sid)
+            $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($id, $Rights, $inherit, 'None', 'Allow')))
+        }
+        # 只写 DACL，**不写 owner**：Set-Acl 是原子的，把 SetOwner 混进去会让整次操作失败
+        # （非提权时 “The security identifier is not allowed to be the owner of this object”），
+        # 结果连 DACL 都没改成 —— 那就是“看起来修了、其实没修”。
+        Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
+        return $true
+    } catch {
+        Log "Set-AclExact($Path) failed: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+# 单独改 owner（icacls 只动 owner，不碰 DACL）。需管理员或 SeRestorePrivilege，失败时回读为 $false。
+function Set-ObjectOwner {
+    param([Parameter(Mandatory)][string]$Path, [string]$Sid = 'S-1-5-32-544')
+    try {
+        & icacls.exe $Path /setowner "*$Sid" 2>&1 | Out-Null
+        $o = (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier]).Value
+        return ($o -eq $Sid)
+    } catch { return $false }
+}
+
+# v8.1: 主机私钥 ACL 是否达标 —— 这是“是否真的修好了”的唯一判据（命令退出码不是）。
+# 要求：a) ACE 集合**恰好**是 {SYSTEM, Administrators} 且都是 Allow+FullControl；
+#       b) owner 也是两者之一。
+function Test-PrivateKeyAclCompliant {
+    param([Parameter(Mandatory)][string]$Path)
+    $keep = @('S-1-5-18', 'S-1-5-32-544')
+    try {
+        $acl = Get-Acl -LiteralPath $Path
+        $ownerSid = $null
+        try { $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value } catch { return $false }
+        if (-not $ownerSid -or ($keep -notcontains $ownerSid)) { return $false }
+        $have = @{}
+        foreach ($ace in @($acl.Access)) {
+            if ($ace.AccessControlType -ne 'Allow') { return $false }
+            $sid = $null
+            try { $sid = $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { return $false }
+            if ($keep -notcontains $sid) { return $false }
+            if (($ace.FileSystemRights -band [Security.AccessControl.FileSystemRights]::FullControl) -ne [Security.AccessControl.FileSystemRights]::FullControl) { return $false }
+            $have[$sid] = $true
+        }
+        return [bool]($have['S-1-5-18'] -and $have['S-1-5-32-544'])
+    } catch { return $false }
+}
+
+# v8.1: 配置/主机密钥的指纹（内容哈希）+ 重启后写盘标记。
+# 判据不看“我这一趟有没有写字节”，也不看进程 StartTime（部分环境读不到，如沙箱/权限受限），
+# 而是“运行中的 sshd 当初加载的指纹 == 磁盘现在的指纹”。
+# 好处：任何来源的漂移（本脚本写了没重启、人工改过、从别的机器拷来）都会在下一次运行自动纠正。
+function Get-SshdStateSignature {
+    param([string]$CfgPath, [string]$DataDir)
+    $parts = @()
+    if ($CfgPath -and (Test-Path -LiteralPath $CfgPath)) {
+        try { $parts += 'cfg:' + (Get-FileHash -LiteralPath $CfgPath -Algorithm SHA256).Hash } catch { $parts += 'cfg:unreadable' }
+    }
+    if ($DataDir -and (Test-Path -LiteralPath $DataDir)) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $DataDir -Filter 'ssh_host_*_key' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+            try { $parts += ($f.Name + ':' + (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash) } catch { $parts += ($f.Name + ':unreadable') }
+        }
+    }
+    return ($parts -join '|')
+}
+
+function Test-SshdRestartNeeded {
+    param([string]$CfgPath, [string]$DataDir, [string]$MarkerPath)
+    $svc = Get-Service -Name sshd -ErrorAction SilentlyContinue
+    if (-not $svc -or $svc.Status -ne 'Running') { return $true }
+    if (-not $MarkerPath) { return $true }
+    $now = Get-SshdStateSignature -CfgPath $CfgPath -DataDir $DataDir
+    if (-not $now) { return $true }
+    $prev = $null
+    try { if (Test-Path -LiteralPath $MarkerPath) { $prev = ([IO.File]::ReadAllText($MarkerPath)).Trim() } } catch { }
+    return ($prev -ne $now)
+}
+
+# 重启成功后立刻调用：把当前指纹记为“服务已加载”。写失败不影响主流程。
+function Set-SshdStateMarker {
+    param([string]$CfgPath, [string]$DataDir, [string]$MarkerPath)
+    if (-not $MarkerPath) { return }
+    try {
+        $dir = Split-Path $MarkerPath
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        [IO.File]::WriteAllText($MarkerPath, (Get-SshdStateSignature -CfgPath $CfgPath -DataDir $DataDir), (New-Object Text.ASCIIEncoding))
+    } catch { Log "write applied-marker failed: $($_.Exception.Message)" }
+}
+
+# v7.2/v7.4: 确保 sshd 数据目录 / sshd_config / 主机密钥的 SYSTEM 可读性。
+# 主机私钥要求（本机 15:44/15:46 实证）：ACL 只含 {SYSTEM, Administrators} 且 owner 也是其中之一，
+# 否则 SYSTEM 身份加载私钥报 UNPROTECTED PRIVATE KEY FILE，表现为服务 SCM 7034 秒退。
+# v8.1 重大修正：不再逐 SID `/remove`。孤儿 SID（异机/域/已删账号）上 icacls 恒 exit 1332
+#   摘不掉（实测），函数却当成修好了 —— 而那正是“从别的机器拷贝密钥”这个本源场景。
+#   改为 /reset 重建 DACL，然后回读验收；验收不过就明确报错，绝不打印成功。
 function Ensure-SshDataAcls {
     param([string]$DataDir, [string]$CfgPath)
     $fixed = @()
+    $failed = @()
     $keep = @('S-1-5-18', 'S-1-5-32-544')   # SYSTEM / Administrators
 
     if ($DataDir -and (Test-Path -LiteralPath $DataDir)) {
@@ -567,16 +393,28 @@ function Ensure-SshDataAcls {
                 }
                 if (-not ($have['S-1-5-18'] -and $have['S-1-5-32-544'])) { $needFix = $true }
                 if ($needFix) {
-                    & icacls.exe $kf /inheritance:r 2>&1 | Out-Null
-                    foreach ($ace in @((Get-Acl -LiteralPath $kf).Access)) {
-                        try {
-                            $sid = $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
-                            if ($keep -notcontains $sid -or $ace.AccessControlType -ne 'Allow') { & icacls.exe $kf /remove:g "*$sid" 2>&1 | Out-Null }
-                        } catch { }
+                    # v8.1: 精确重建 DACL（不再逐 SID 摘，也不依赖 /reset 后的继承副本）
+                    $null = Set-AclExact -Path $kf -SidList @('S-1-5-18', 'S-1-5-32-544')
+                    $ownerNow = $null
+                    try { $ownerNow = (Get-Acl -LiteralPath $kf).GetOwner([Security.Principal.SecurityIdentifier]).Value } catch { }
+                    if (-not $ownerNow -or ($keep -notcontains $ownerNow)) {
+                        $null = Set-ObjectOwner -Path $kf -Sid 'S-1-5-32-544'
                     }
-                    & icacls.exe $kf /grant '*S-1-5-18:F' '*S-1-5-32-544:F' 2>&1 | Out-Null
-                    & icacls.exe $kf /setowner '*S-1-5-32-544' 2>&1 | Out-Null
-                    $fixed += $kf
+                    # 回读验收 —— 不达标就计入 $failed，不再谎报“已规范化”
+                    if (Test-PrivateKeyAclCompliant -Path $kf) { $fixed += $kf }
+                    else {
+                        $failed += $kf
+                        $nowOwner = ''
+                        $nowAces = @()
+                        try {
+                            $a = Get-Acl -LiteralPath $kf
+                            $nowOwner = $a.GetOwner([Security.Principal.SecurityIdentifier]).Value
+                            $nowAces = @($a.Access | ForEach-Object { $_.IdentityReference.Value })
+                        } catch { }
+                        Write-Err "主机私钥 ACL 未能规范化: $kf"
+                        Write-Host "    owner=$nowOwner ; ACE=$($nowAces -join ', ')" -ForegroundColor DarkYellow
+                        Write-Host "    需要求：owner = SYSTEM/Administrators，ACE 只有这两条。需管理员权限。" -ForegroundColor DarkYellow
+                    }
                 }
             } catch { }
         }
@@ -603,6 +441,8 @@ function Ensure-SshDataAcls {
         } catch { }
     }
     if ($fixed.Count) { Write-Warn ("已规范化 sshd 密钥/配置 ACL（主机私钥 = 仅 SYSTEM + Administrators）: " + ($fixed -join '; ')) }
+    if ($failed.Count) { Write-Err ("以下主机密钥 ACL 仍不达标（sshd 以 SYSTEM 运行时会拒载）: " + ($failed -join '; ')) }
+    $script:AclUnfixable = @($failed)
     return $fixed.Count
 }
 
@@ -662,318 +502,170 @@ function New-EmptyPassphraseKey {
     return (& $verify ([int]$LASTEXITCODE))
 }
 
-# v7.7: 快速联网探测（DNS + TCP 443，DNS/TCP 各 2s）。完全离线时
-# Add-WindowsCapability/DISM 报 0x80240438（DNS 解析失败）、winget 报源不可用、
-# GitHub 直接解析失败 —— 这些路径耗时且必然失败，提前探测以便跳过。
-function Test-HostReachable {
-    param([string]$Name, [int]$TimeoutMs = 2000)
-    $dns = $false
-    try {
-        # 用异步解析加超时上限：DNS 服务器无响应时 GetHostAddresses 可能阻塞十秒以上
-        $iar = [System.Net.Dns]::BeginGetHostAddresses($Name, $null, $null)
-        if ($iar.AsyncWaitHandle.WaitOne($TimeoutMs)) {
-            $addrs = [System.Net.Dns]::EndGetHostAddresses($iar)
-            $dns = [bool]($addrs -and $addrs.Count -gt 0)
-        }
-    } catch { $dns = $false }
-    $tcp = $false
-    if ($dns) {
-        $client = $null
-        try {
-            $client = New-Object System.Net.Sockets.TcpClient
-            $iar = $client.BeginConnect($Name, 443, $null, $null)
-            if ($iar.AsyncWaitHandle.WaitOne($TimeoutMs)) {
-                $client.EndConnect($iar)
-                $tcp = $true
-            }
-        } catch { $tcp = $false }
-        finally { if ($client) { $client.Close() } }
-    }
-    return [pscustomobject]@{ Name = $Name; Dns = $dns; Tcp = $tcp; Ok = $tcp }
-}
-
-function Format-HostReach {
-    param($Probe)
-    if (-not $Probe) { return '未知' }
-    if ($Probe.Ok) { return '可达' }
-    if (-not $Probe.Dns) { return '不可达（DNS 解析失败）' }
-    return 'DNS 可解析但 TCP 443 被拦'
-}
-
-# v7.7: 错误码 → 人话（离线机上 WU/DISM/winget 的失败会成串出现，避免只看到裸数字）
-function Get-ErrorHint {
-    param([string]$Text)
-    if (-not $Text) { return '' }
-    $map = @(
-        @{ P = '0x80240438|0x80072EE7|\b11001\b|NAME_NOT_RESOLVED|未能解析此远程名称'; H = 'DNS 解析失败/无外网（Windows Update、DISM 与 GitHub 都会失败）' },
-        @{ P = '0x8024402C|0x80244018|0x80072EE2|forbidden|HTTP 403'; H = '代理或防火墙拦截了 Windows Update（HTTP 403 / 超时）' },
-        @{ P = '0x800F0954'; H = 'WSUS/GPO 指定了更新源，禁止回退到 Windows Update' },
-        @{ P = '0x800F081F|0x800F0906'; H = '没有可用的组件源（离线或源版本不匹配）' },
-        @{ P = '0x8A15000F|1978335217'; H = 'winget 源索引不可用（离线/源未初始化）' }
-    )
-    foreach ($m in $map) { if ($Text -match $m.P) { return $m.H } }
-    return ''
-}
-
-function Format-Win32Code {
-    param([int]$Code)
-    return ('0x{0:X8}' -f ([uint32]([int64]$Code -band 4294967295L)))
-}
-
-# v7.7: 离线负载信任判定（对抗性审查后加固）：
-#   Signed   —— 负载内全部 .exe/.dll 都是有效的 Microsoft Authenticode 签名
-#   Manifest —— 负载内有 SHA256SUMS.txt，清单覆盖全部文件且哈希全部匹配
-#   None     —— 未签名且无清单（GitHub 便携版机器上重新采集的包属于此类）
-#   Invalid  —— 有清单但校验失败（损坏/篡改/路径非法/文件未覆盖），必须拒绝
-# 只在 sshd.exe 上验签会被「签名 sshd + 放入恶意 DLL/脚本」绕过，故 Signed 覆盖全部二进制；
-# 清单必须自洽且覆盖全部文件，校验失败不再降级为“无清单”。
-function Get-PayloadTrust {
-    param([string]$PayloadDir)
-    $base = ([IO.Path]::GetFullPath($PayloadDir)).TrimEnd('\', '/')
-
-    # 清单优先：有清单时以清单为准（即使二进制有签名，也能发现文件被改动/清单损坏）。
-    # 清单只认负载目录内的（不读父目录，避免误吃脚本目录里无关的清单）。
-    $manifest = $null
-    foreach ($name in @('SHA256SUMS.txt', 'SHA256SUMS')) {
-        $m = Join-Path $base $name
-        if (Test-Path -LiteralPath $m -PathType Leaf) { $manifest = $m; break }
-    }
-    if ($manifest) {
-        $count = 0
-        $bad = @()
-        $listed = @{}
-        try {
-            foreach ($line in @(Get-Content -LiteralPath $manifest -ErrorAction Stop)) {
-                $line = (([string]$line) -replace '^\uFEFF', '').Trim()
-                if (-not $line -or $line.StartsWith('#')) { continue }
-                if ($line -match '^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
-                    $want = $Matches[1].ToLowerInvariant()
-                    $rel  = (($Matches[2] -replace '/', '\')).Trim()
-                    # 拒绝绝对路径与 .. 穿越；清单只能引用负载内部文件
-                    if ([IO.Path]::IsPathRooted($rel) -or $rel -match '(^|\\)\.\.(\\|$)') {
-                        $bad += "badpath:$rel"
-                        continue
-                    }
-                    $listed[$rel.ToLowerInvariant()] = $true
-                    $f = Join-Path $base $rel
-                    if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { $bad += "missing:$rel"; continue }
-                    $count++
-                    $got = (Get-FileHash -LiteralPath $f -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
-                    if ($got -ne $want) { $bad += "mismatch:$rel" }
-                }
-            }
-        } catch { $bad += $_.Exception.Message }
-        $uncovered = @(Get-ChildItem -LiteralPath $base -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
-            $rel = $_.FullName.Substring($base.Length).TrimStart('\', '/')
-            if ($rel -notmatch '^(SHA256SUMS\.txt|SHA256SUMS)$' -and -not $listed.ContainsKey($rel.ToLowerInvariant())) { $rel }
-        })
-        if ($count -gt 0 -and -not $bad.Count -and -not $uncovered.Count) {
-            return [pscustomobject]@{ Level = 'Manifest'; Detail = ('SHA256SUMS 校验通过（' + $count + ' 个文件）') }
-        }
-        $why = @()
-        if ($bad.Count) { $why += ((@($bad | Select-Object -First 4)) -join ', ') }
-        if ($uncovered.Count) { $why += ('未覆盖: ' + ((@($uncovered | Select-Object -First 6)) -join ',')) }
-        return [pscustomobject]@{ Level = 'Invalid'; Detail = ('清单校验失败: ' + ($why -join '; ')) }
-    }
-
-    # 无清单：全部 .exe/.dll 都是 Microsoft 签名才算 Signed
-    # （只在 sshd.exe 上验签会被「签名 sshd + 恶意 DLL」绕过）
-    $binaries = @(Get-ChildItem -LiteralPath $base -Recurse -File -Force -ErrorAction SilentlyContinue |
-                  Where-Object { $_.Extension -in @('.exe', '.dll') })
-    $unsigned = @()
-    foreach ($b in $binaries) {
-        try {
-            $s = Get-AuthenticodeSignature -LiteralPath $b.FullName -ErrorAction Stop
-            if ($s.Status -ne 'Valid' -or -not $s.SignerCertificate -or ([string]$s.SignerCertificate.Subject) -notmatch 'Microsoft') {
-                $unsigned += $b.Name
-            }
-        } catch { $unsigned += ($b.Name + ': ' + $_.Exception.Message) }
-    }
-    if ($binaries.Count -gt 0 -and -not $unsigned.Count) {
-        $subject = ''
-        try { $subject = [string](Get-AuthenticodeSignature -LiteralPath (Join-Path $base 'sshd.exe') -ErrorAction Stop).SignerCertificate.Subject } catch { }
-        return [pscustomobject]@{ Level = 'Signed'; Detail = ('全部二进制 Authenticode 有效: ' + $subject) }
-    }
-    $sigDetail = if ($unsigned.Count) { '未签名/无效: ' + ((@($unsigned | Select-Object -First 3)) -join ', ') }
-                 else { '未找到 .exe/.dll' }
-    return [pscustomobject]@{ Level = 'None'; Detail = ('签名=' + $sigDetail + '；无 SHA256SUMS 清单') }
-}
-
 # v7: 解析本地离线负载目录（含 sshd.exe）。候选：显式 -PackagePath（zip 或目录）→
 # 脚本目录下的常见布局（bundle zip / 解出的 payload / Win64 zip）→ 上级目录的 bundle zip。
 # 全新系统常无外网或被墙：有离线负载即可不依赖 WU / winget / GitHub 完成安装。
-# v7.7: 返回对象（Dir / Source / FromPackage / ExtractRoot），供信任判定与临时目录清理使用。
+# v8.3: 校验一个 payload 目录能否在无人值守下使用（sshd.exe 需为有效的 Microsoft 签名）。
+# 返回 @{ Trusted; Status; Subject; Reason }，任何情况都不抛异常。
+# 闸门本身不放宽（安全水位不动）：只把「拒收」从"整条离线链路直接死掉"改成"跳过这一份，继续看下一份"。
+function Test-PayloadSignature {
+    param([string]$Dir)
+    $exe = if ($Dir) { Join-Path $Dir 'sshd.exe' } else { '' }
+    if (-not $exe -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+        return @{ Trusted = $false; Status = 'Missing'; Subject = ''; Reason = '目录内没有 sshd.exe' }
+    }
+    try {
+        $sig  = Get-AuthenticodeSignature -LiteralPath $exe -ErrorAction Stop
+        $subj = ''
+        if ($sig.SignerCertificate) { $subj = [string]$sig.SignerCertificate.Subject }
+        $ok = ($sig.Status -eq 'Valid') -and ($subj -match 'Microsoft')
+        if ($ok) { $reason = '签名有效（Microsoft）' }
+        elseif ($subj) { $reason = ('签名=' + $sig.Status + '，签署者=' + $subj) }
+        else { $reason = ('签名=' + $sig.Status + '，无签署者（未签名）') }
+        return @{ Trusted = $ok; Status = [string]$sig.Status; Subject = $subj; Reason = $reason }
+    } catch {
+        return @{ Trusted = $false; Status = 'Error'; Subject = ''; Reason = ('签名校验异常: ' + $_.Exception.Message) }
+    }
+}
+
+# v8.3: 只清理本脚本自己在 %TEMP% 下解出来的 openssh-payload-* 整棵目录，绝不碰其它路径。
+# 注意：Install-FromPayload 拿到的是解压出来的 bundle 内的 payload 子目录，
+# 所以必须向上找到 %TEMP% 下那一层 openssh-payload-* 再整棵删；
+# 原实现直接删 $PayloadDir（= payload 子目录），临时根目录连同 config/README 一直留着
+# 实测残留：16:12 / 16:22 两坨各 8.2 MB（21 个文件）。
+function Remove-OwnedTempPayload {
+    param([string]$Dir)
+    if (-not $Dir) { return }
+    $full = $null
+    try { $full = [IO.Path]::GetFullPath($Dir) } catch { return }
+    $tmpRoot = [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\')
+    $own = $null
+    $cur = $full.TrimEnd('\')
+    while ($cur -and $cur.Length -gt $tmpRoot.Length) {
+        $parent = [IO.Path]::GetDirectoryName($cur)
+        if (-not $parent) { break }
+        if ([string]::Equals($parent.TrimEnd('\'), $tmpRoot, [StringComparison]::OrdinalIgnoreCase) -and
+            ([IO.Path]::GetFileName($cur) -like 'openssh-payload-*')) { $own = $cur; break }
+        $cur = $parent.TrimEnd('\')
+    }
+    if (-not $own) { return }   # 不在 %TEMP%\openssh-payload-* 之下：一概不动
+    Remove-Item -LiteralPath $own -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 function Resolve-OfflinePayload {
     param([string]$ExplicitPath = "")
     $here = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
-    $dirCands = @(
-        [pscustomobject]@{ Path = (Join-Path $here 'OpenSSH-Offline-Bundle'); FromPackage = $true },
-        [pscustomobject]@{ Path = (Join-Path $here 'payload'); FromPackage = $false },
-        [pscustomobject]@{ Path = (Join-Path $here 'OpenSSH-Win64'); FromPackage = $false }
+    $cands = @(
+        (Join-Path $here 'OpenSSH-Offline-Bundle'),
+        (Join-Path $here 'payload'),
+        (Join-Path $here 'OpenSSH-Win64')
     )
-    $zipCands = @(
-        [pscustomobject]@{ Path = (Join-Path $here 'OpenSSH-Offline-Bundle.zip'); FromPackage = $true },
-        [pscustomobject]@{ Path = (Join-Path $here 'OpenSSH-Win64.zip'); FromPackage = $false },
-        [pscustomobject]@{ Path = (Join-Path (Split-Path $here -Parent) 'OpenSSH-Offline-Bundle.zip'); FromPackage = $true }
+    $zips = @(
+        (Join-Path $here 'OpenSSH-Offline-Bundle.zip'),
+        (Join-Path $here 'OpenSSH-Win64.zip'),
+        (Join-Path (Split-Path $here -Parent) 'OpenSSH-Offline-Bundle.zip')
     )
     if ($ExplicitPath) {
-        # 显式路径只认它自己：拼错/不可用时必须失败，不能静默改用别的包
-        # （否则调用方仍按「-PackagePath 人工确认」信任回退包）
-        if (Test-Path -LiteralPath $ExplicitPath -PathType Container) {
-            $dirCands = @([pscustomobject]@{ Path = $ExplicitPath; FromPackage = $false })
-            $zipCands = @()
-        } else {
-            $dirCands = @()
-            $zipCands = @([pscustomobject]@{ Path = $ExplicitPath; FromPackage = $false })
-        }
+        if (Test-Path -LiteralPath $ExplicitPath -PathType Container) { $cands = @($ExplicitPath) + $cands }
+        else { $zips = @($ExplicitPath) + $zips }
     }
-    foreach ($c in $dirCands) {
-        if (-not $c.Path) { continue }
+    # v8.3: 逐候选校验，坏的一份不再阻断后面的好包。
+    # 原实现返回"第一个含 sshd.exe 的候选"且不校验：旁边若有过期/未签名的
+    # OpenSSH-Offline-Bundle 目录，会一直选中它，被闸门拒收后整条离线链路即告失败
+    # （即使同一目录下就躺着新版签名 zip）。
+    $script:PayloadRejects = @()
+    $trustAll = [bool]$ExplicitPath     # 显式 -PackagePath = 人工确认，跳过签名校验
+    $result = $null
+
+    foreach ($c in $cands) {
+        if (-not $c) { continue }
         foreach ($sub in @('', 'payload')) {
-            $d = if ($sub) { Join-Path $c.Path $sub } else { $c.Path }
-            if (Test-Path -LiteralPath (Join-Path $d 'sshd.exe')) {
-                Log "offline payload resolved: $d (source=dir, package=$($c.FromPackage))"
-                return [pscustomobject]@{ Dir = $d; Source = ('directory: ' + $d); FromPackage = $c.FromPackage; ExtractRoot = '' }
-            }
+            $d = if ($sub) { Join-Path $c $sub } else { $c }
+            if (-not (Test-Path -LiteralPath (Join-Path $d 'sshd.exe'))) { continue }
+            if ($trustAll) { $result = $d; break }
+            $v = Test-PayloadSignature -Dir $d
+            if ($v.Trusted) { $result = $d; break }
+            $script:PayloadRejects += ('目录 ' + $d + ' 不可用：' + $v.Reason)
+            Log ('payload candidate rejected (dir): ' + $d + ' : ' + $v.Reason)
+            break
         }
+        if ($result) { break }
     }
-    foreach ($z in $zipCands) {
-        if (-not $z.Path -or -not (Test-Path -LiteralPath $z.Path -PathType Leaf)) { continue }
-        try {
-            $ex = Join-Path $env:TEMP ('openssh-payload-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-            Expand-Archive -LiteralPath $z.Path -DestinationPath $ex -Force -ErrorAction Stop
-            Log "offline payload extracted: $($z.Path) -> $ex"
-            # v7.1: 含多架构时优先 Win64（原「递归取第一个」可能选中 Win32）
-            $hits = @(Get-ChildItem -LiteralPath $ex -Recurse -Filter 'sshd.exe' -File -ErrorAction SilentlyContinue)
-            if ($hits.Count -gt 0) {
+    if (-not $result) {
+        foreach ($z in $zips) {
+            if (-not $z -or -not (Test-Path -LiteralPath $z -PathType Leaf)) { continue }
+            $ex = $null
+            try {
+                $ex = Join-Path $env:TEMP ('openssh-payload-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+                Expand-Archive -LiteralPath $z -DestinationPath $ex -Force -ErrorAction Stop
+                Log "offline payload extracted: $z -> $ex"
+                # v7.1: 含多架构时优先 Win64（原「递归取第一个」可能选中 Win32）
+                $hits = @(Get-ChildItem -LiteralPath $ex -Recurse -Filter 'sshd.exe' -File -ErrorAction SilentlyContinue)
+                if ($hits.Count -eq 0) {
+                    $script:PayloadRejects += ('压缩包 ' + $z + ' 不可用：包内没有 sshd.exe')
+                    Log ('payload candidate rejected (zip, no sshd.exe): ' + $z)
+                    Remove-OwnedTempPayload -Dir $ex
+                    continue
+                }
                 $best = @($hits | Where-Object { $_.FullName -match 'Win64' -and $_.FullName -notmatch 'Win32' } | Select-Object -First 1)
                 if (-not $best.Count) { $best = @($hits | Select-Object -First 1) }
-                Log "offline payload resolved: $($best[0].DirectoryName) (source=$($z.Path), package=$($z.FromPackage))"
-                return [pscustomobject]@{ Dir = $best[0].DirectoryName; Source = ('zip: ' + $z.Path); FromPackage = $z.FromPackage; ExtractRoot = $ex }
+                $dir = $best[0].DirectoryName
+                if ($trustAll) { $result = $dir; break }
+                $v = Test-PayloadSignature -Dir $dir
+                if ($v.Trusted) { $result = $dir; break }
+                $script:PayloadRejects += ('压缩包 ' + $z + ' 不可用：' + $v.Reason)
+                Log ('payload candidate rejected (zip): ' + $z + ' : ' + $v.Reason)
+                Remove-OwnedTempPayload -Dir $ex
+            } catch {
+                Log "offline payload extract failed: $z : $($_.Exception.Message)"
+                $script:PayloadRejects += ('压缩包 ' + $z + ' 解压失败：' + $_.Exception.Message)
+                Remove-OwnedTempPayload -Dir $ex
             }
-            Remove-Item -LiteralPath $ex -Recurse -Force -ErrorAction SilentlyContinue
-        } catch {
-            Log "offline payload extract failed: $($z.Path) : $($_.Exception.Message)"
-            if ($ex -and (Test-Path -LiteralPath $ex)) { Remove-Item -LiteralPath $ex -Recurse -Force -ErrorAction SilentlyContinue }
         }
     }
+    if ($result) { Log "offline payload resolved: $result" }
     # v7.1: 显式指定的路径不可用时明确告警（不再静默改用其它候选）
-    if ($ExplicitPath) { Write-Warn "指定的离线包不可用（zip 或含 sshd.exe 的目录）: $ExplicitPath" }
-    return $null
+    elseif ($ExplicitPath) { Write-Warn "指定的离线包不可用（zip 或含 sshd.exe 的目录）: $ExplicitPath" }
+    if (-not $result -and $script:PayloadRejects.Count) {
+        foreach ($r in $script:PayloadRejects) { Write-Warn ('离线负载候选被拒：' + $r) }
+    }
+    return $result
 }
 
 # v7: 从离线负载安装 OpenSSH Server（复制到 System32\OpenSSH，与系统内置布局一致）。
-# v7.1: 注册后复核服务（防"复制成功但服务没注册"的假成功）；补建 ssh-agent 服务；
-#       sc.exe 改免内嵌引号写法（pwsh7 会把引号转义成字面 \" 传参）。
-# v7.7: 信任判定改为三级（见 Get-PayloadTrust）；失败/被拒时清理临时解压目录；
-#       记录负载版本与哈希。返回 sshd.exe 路径，失败返回 $null。
+# v7.1: 默认校验负载内 sshd.exe 的 Microsoft Authenticode 签名（-TrustPayload 跳过，
+#       显式 -PackagePath 视为已人工确认）；注册后复核服务（防"复制成功但服务没注册"
+#       的假成功）；补建 ssh-agent 服务；sc.exe 改免内嵌引号写法（pwsh7 会把引号转义成
+#       字面 \" 传参）；成功后清理临时解压目录。返回 sshd.exe 路径，失败返回 $null。
 function Install-FromPayload {
-    param(
-        [string]$PayloadDir,
-        [switch]$TrustPayload,
-        [switch]$PackageTrusted,
-        [string]$ExtractRoot = ""
-    )
+    param([string]$PayloadDir, [switch]$TrustPayload)
     if (-not $PayloadDir -or -not (Test-Path -LiteralPath (Join-Path $PayloadDir 'sshd.exe'))) { return $null }
-    $payloadBase = ([IO.Path]::GetFullPath($PayloadDir)).TrimEnd('\', '/')
-    $cleanup = {
-        if ($ExtractRoot -and (Test-Path -LiteralPath $ExtractRoot)) {
-            Remove-Item -LiteralPath $ExtractRoot -Recurse -Force -ErrorAction SilentlyContinue
-        } elseif ($PayloadDir -like (Join-Path $env:TEMP 'openssh-payload-*')) {
-            Remove-Item -LiteralPath $PayloadDir -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
-    # v7.7: 负载内不允许符号链接/junction —— 复制会跟随到负载外
-    $links = @()
-    $rootItem = Get-Item -LiteralPath $payloadBase -Force -ErrorAction SilentlyContinue
-    if ($rootItem -and ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        $links += $rootItem
-    } else {
-        $links += @(Get-ChildItem -LiteralPath $payloadBase -Recurse -Force -ErrorAction SilentlyContinue |
-                    Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })
-    }
-    if ($links.Count) {
-        $names = (@($links | Select-Object -First 3 | ForEach-Object { $_.Name })) -join ', '
-        Write-Warn "离线负载包含符号链接/junction，已拒绝: $names"
-        & $cleanup
-        return $null
-    }
-    # v7.7 安全边界：自动探测只信任命名的 OpenSSH-Offline-Bundle（PackageTrusted）；
-    # 散装 payload / Win64 目录、任意目录都必须用 -PackagePath 显式确认。
-    # 否则“脚本下载目录里被投放 payload\sshd.exe”会被自动提权执行。
-    if (-not $PackageTrusted -and -not $TrustPayload) {
-        Write-Warn "离线负载既不是命名的 OpenSSH-Offline-Bundle 包，也未用 -PackagePath 显式指定；已拒绝（散装目录请用 -PackagePath）"
-        & $cleanup
-        return $null
-    }
-    try { $trust = Get-PayloadTrust -PayloadDir $payloadBase }
-    catch { $trust = [pscustomobject]@{ Level = 'Invalid'; Detail = ('信任校验异常: ' + $_.Exception.Message) } }
-    $trustLevel  = if ($trust) { [string]$trust.Level } else { 'Invalid' }
-    $trustDetail = if ($trust) { $trust.Detail } else { '信任校验未返回结果' }
-    if ($trustLevel -eq 'Invalid') {
-        # 完整性失败（有清单但不匹配/文件缺失/路径非法）不能靠“随包分发”放行
-        if (-not $TrustPayload) {
-            Write-Warn "离线负载完整性校验失败（$trustDetail），已拒绝安装；如确认来源可信请用 -PackagePath 显式指定"
-            & $cleanup
+    if (-not $TrustPayload) {
+        try {
+            $sig = Get-AuthenticodeSignature -LiteralPath (Join-Path $PayloadDir 'sshd.exe') -ErrorAction Stop
+            if ($sig.Status -ne 'Valid' -or -not ($sig.SignerCertificate -and $sig.SignerCertificate.Subject -match 'Microsoft')) {
+                Write-Warn "离线负载未通过 Microsoft 签名校验（$($sig.Status)），已拒绝自动使用；如确认来源可信请用 -PackagePath 显式指定"
+                return $null
+            }
+        } catch {
+            Write-Warn "离线负载签名校验失败（$($_.Exception.Message)），已拒绝自动使用"
             return $null
         }
-        Write-Warn "离线负载完整性校验失败（$trustDetail），按 -PackagePath 人工确认继续"
-    } elseif ($trustLevel -eq 'None') {
-        if ($TrustPayload) {
-            Write-Warn "离线负载未签名且无哈希清单（$trustDetail），按 -PackagePath 人工确认继续"
-        } elseif ($PackageTrusted) {
-            Write-Warn "离线负载未签名且无哈希清单（$trustDetail）；按随脚本分发的包内负载继续"
-        } else {
-            Write-Warn "离线负载未签名且无哈希清单（$trustDetail），已拒绝自动使用；如确认来源可信请用 -PackagePath 显式指定"
-            & $cleanup
-            return $null
-        }
-    } else {
-        Write-Host ("    负载校验: {0}（{1}）" -f $trustLevel, $trustDetail) -ForegroundColor DarkGray
-        Log ("payload trust={0}: {1}" -f $trustLevel, $trustDetail)
     }
     try {
-        try {
-            $vi = (Get-Item -LiteralPath (Join-Path $payloadBase 'sshd.exe')).VersionInfo
-            $hash = (Get-FileHash -LiteralPath (Join-Path $payloadBase 'sshd.exe') -Algorithm SHA256 -ErrorAction Stop).Hash
-            Log ("payload sshd: FileVersion={0} ProductVersion={1} sha256={2}" -f $vi.FileVersion, $vi.ProductVersion, $hash)
-        } catch { }
         $dst = Join-Path $env:WINDIR 'System32\OpenSSH'
         $svc = Get-Service -Name sshd -ErrorAction SilentlyContinue
         if ($svc -and $svc.Status -ne 'Stopped') { Stop-Service sshd -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 400 }
         if (-not (Test-Path -LiteralPath $dst)) { New-Item -ItemType Directory -Force -Path $dst | Out-Null }
-
-        # v7.7: 逐文件复制（LiteralPath 兼容含 [ ] 的目录）；跳过清单与脚本，
-        # 不执行负载内的 install-sshd.ps1（任意脚本执行面）
-        $copied = 0
-        $skippedScripts = @()
-        foreach ($f in @(Get-ChildItem -LiteralPath $payloadBase -Recurse -File -Force -ErrorAction Stop)) {
-            $rel = $f.FullName.Substring($payloadBase.Length).TrimStart('\', '/')
-            if ($rel -ieq 'SHA256SUMS.txt' -or $rel -ieq 'SHA256SUMS') { continue }
-            if ($f.Extension -in @('.ps1', '.psm1', '.psd1')) { $skippedScripts += $rel; continue }
-            $target = Join-Path $dst $rel
-            $tdir = Split-Path $target -Parent
-            if ($tdir -and -not (Test-Path -LiteralPath $tdir)) { New-Item -ItemType Directory -Force -Path $tdir | Out-Null }
-            Copy-Item -LiteralPath $f.FullName -Destination $target -Force -ErrorAction Stop
-            $copied++
-        }
-        if ($copied -eq 0) { throw '负载复制后没有任何文件（sshd.exe 缺失？）' }
-        if ($skippedScripts.Count) { Log ('payload: skipped script files: ' + ($skippedScripts -join ', ')) }
-        # 清掉历史版本可能残留的清单（不属于运行时组件，也避免下次 Build-Bundle 自举）
-        foreach ($n in @('SHA256SUMS.txt', 'SHA256SUMS')) {
-            $p = Join-Path $dst $n
-            if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
-        }
+        Copy-Item -Path (Join-Path $PayloadDir '*') -Destination $dst -Recurse -Force -ErrorAction Stop
         $sshdFull = Join-Path $dst 'sshd.exe'
-        if (-not (Test-Path -LiteralPath $sshdFull)) { throw "sshd.exe 未复制到 $sshdFull" }
-        $svcNow = Get-Service -Name sshd -ErrorAction SilentlyContinue
-        if ($svcNow) {
-            # 已有服务时修正 binPath，避免沿用旧安装（Program Files/失效路径）
-            & sc.exe config sshd binPath= $sshdFull start= auto obj= LocalSystem 2>&1 | Out-Null
-            Log "payload: sc config sshd (exit=$LASTEXITCODE)"
+        $setupScript = Join-Path $dst 'install-sshd.ps1'
+        if (Test-Path -LiteralPath $setupScript) {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $setupScript 2>&1 | Out-Null
+            Log "payload: ran install-sshd.ps1 (exit=$LASTEXITCODE)"
         } else {
-            & sc.exe create sshd binPath= $sshdFull start= auto DisplayName= 'OpenSSH SSH Server' obj= LocalSystem 2>&1 | Out-Null
-            Log "payload: sc create sshd (exit=$LASTEXITCODE)"
+            $null = Register-SshdService -SshdExe $sshdFull
+            Log "payload: sc create sshd"
         }
         # v7.1: 复核服务（失败时第 6 步会再兜底重试，但这里必须可见）
         if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
@@ -985,17 +677,15 @@ function Install-FromPayload {
             & sc.exe create ssh-agent binPath= $agentExe start= demand DisplayName= 'OpenSSH Authentication Agent' obj= LocalSystem 2>&1 | Out-Null
             Log "payload: sc create ssh-agent (exit=$LASTEXITCODE)"
         }
-        # v7.7: 临时解压目录只服务于本次安装，成功/失败都清理
-        $result = Get-SshdExePath
-        & $cleanup
-        return $result
+        return (Get-SshdExePath)
     } catch {
         Log "Install-FromPayload failed: $($_.Exception.Message)"
-        & $cleanup
         return $null
+    } finally {
+        # v8.3: 成败都清理本次解压出来的临时目录（原实现只在成功路径清理，失败残留约 4MB/次）
+        Remove-OwnedTempPayload -Dir $PayloadDir
     }
 }
-
 # v6: 解析「sshd 实际会使用的家目录」（2026-10-12 真机定位的关键修复）。
 # sshd 的 home 与 authorized_keys 查找路径都跟随注册表 ProfileList\<SID>\ProfileImagePath：
 #   - 正常账号 → C:\Users\<user>；
@@ -1117,7 +807,6 @@ function Add-PublicKeyToUser {
     if (-not (Test-Path -LiteralPath $pub)) { return @() }
     $pubLine = (Get-Content -LiteralPath $pub -Raw).Trim()
     if (-not $pubLine) { return @() }
-    $domUser = "$env:COMPUTERNAME\$UserName"
     $written = @()
     foreach ($homeDir in @(Get-SshHomeDirs -UserName $UserName)) {
         $sshD     = Join-Path $homeDir '.ssh'
@@ -1130,13 +819,8 @@ function Add-PublicKeyToUser {
             if ($existing -notmatch [regex]::Escape($pubLine)) {
                 Add-Content -LiteralPath $userKeys -Value $pubLine -Encoding ascii -ErrorAction Stop
             }
-            # .ssh 目录与 authorized_keys 必须含 SYSTEM + Administrators 读权限（见 v4 修复说明）
-            & icacls.exe $sshD /inheritance:r 2>&1 | Out-Null
-            & icacls.exe $sshD /grant:r "${domUser}:(OI)(CI)F" 2>&1 | Out-Null
-            & icacls.exe $sshD /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' 2>&1 | Out-Null
-            & icacls.exe $userKeys /inheritance:r 2>&1 | Out-Null
-            & icacls.exe $userKeys /grant:r "${domUser}:F" 2>&1 | Out-Null
-            & icacls.exe $userKeys /grant '*S-1-5-18:F' '*S-1-5-32-544:F' 2>&1 | Out-Null
+            # .ssh 目录与 authorized_keys 必须含 SYSTEM + Administrators 读权限（平台事实 2）
+            Set-SshUserFileAcl -AccountName $UserName -SshDir $sshD -KeysFile $userKeys
             $written += $userKeys
         } catch {
             Log "Add-PublicKeyToUser($UserName) -> $sshD failed: $($_.Exception.Message)"
@@ -1225,6 +909,266 @@ function Register-AutoResume {
     }
 }
 
+
+# ============================================================
+# 配置 / 账号 / 服务 / 验证 —— v8 从主流程里提到这里
+# ============================================================
+
+# v8.1: 无损读写文本文件 —— 保留原文件编码（BOM 探测 → 严格 UTF-8 试解码 → 回退 ANSI）。
+# 目的：脚本改写 sshd_config 时不能弄坏文件里既有的非 ASCII 内容，
+# 也不能让 5.1（默认 ANSI）与 7（默认 UTF-8）因默认编码不同而产出不同字节。
+function Get-TextFileEncoding {
+    param([Parameter(Mandatory)][string]$Path)
+    $b = [IO.File]::ReadAllBytes($Path)
+    if ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF) { return (New-Object Text.UTF8Encoding($true)) }
+    if ($b.Length -ge 2 -and $b[0] -eq 0xFF -and $b[1] -eq 0xFE) { return (New-Object Text.UnicodeEncoding($false, $true)) }
+    if ($b.Length -ge 2 -and $b[0] -eq 0xFE -and $b[1] -eq 0xFF) { return (New-Object Text.UnicodeEncoding($true, $true)) }
+    try {
+        $strict = New-Object Text.UTF8Encoding($false, $true)
+        $null = $strict.GetString($b)
+        return (New-Object Text.UTF8Encoding($false))
+    } catch { return [Text.Encoding]::Default }
+}
+
+# 设置 sshd 的监听端口。
+# v8 修两处：
+#   a) 原实现无条件备份+重写配置，导致每次重跑都多一份 .bak 且被迫重启服务；
+#      现在内容没变就不写、不备份。
+#   b) 原实现只在「Match 块行号 > 0」时插入 Port；若第一行就是 Match 块，
+#      Port 会被追加到文件末尾 —— 那样它落在 Match 块内，成为条件指令而失效。
+#      现在显式处理 index 0（插到文件最前面）。
+# v8.1：读写都按文件自己的编码(Get-TextFileEncoding)，并不再把中文写进配置——
+#   原实现 -Encoding ascii 把脚本自己写的中文注释全打成 '?'（生产机器上可见）。
+# 返回 $true 表示配置真的被改动。
+function Set-SshdPort {
+    param([int]$Port, [string]$CfgPath)
+    $dir = Split-Path $CfgPath
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+
+    if (-not (Test-Path -LiteralPath $CfgPath)) {
+        Write-Warn "未找到 sshd_config，创建标准默认配置"
+        # 注释一律用 ASCII：sshd_config 是字节文件，任何编码转换都只会带来麻烦
+        $tpl = @(
+            "# OpenSSH Server config (created by setup-ssh.ps1)",
+            "# Keep all comments ASCII-only: cmdlets rewrite non-ASCII as '?'.",
+            "Port $Port",
+            "",
+            "PasswordAuthentication yes",
+            "PubkeyAuthentication yes",
+            "",
+            "# Do NOT add a 'Match Group administrators' block: on Windows it makes the",
+            "# auth child process crash (0xc0000005). See CHANGELOG platform fact 3.",
+            "AuthorizedKeysFile .ssh/authorized_keys",
+            "",
+            "# authorized_keys and the .ssh directory must stay readable by SYSTEM and",
+            "# Administrators, otherwise sshd reports 'Permission denied (publickey)'.",
+            "",
+            "Subsystem sftp sftp-server.exe"
+        )
+        [IO.File]::WriteAllText($CfgPath, (($tpl -join "`r`n") + "`r`n"), (New-Object Text.UTF8Encoding($false)))
+        return $true
+    }
+
+    $enc   = Get-TextFileEncoding -Path $CfgPath
+    $raw   = [IO.File]::ReadAllText($CfgPath, $enc)
+    $nl    = if ($raw -match "`r`n") { "`r`n" } else { "`n" }
+    $lines = @($raw -split "`r?`n")
+    $new   = @($lines)
+    $found = $false
+    for ($i = 0; $i -lt $new.Count; $i++) {
+        if ($new[$i] -match '^\s*Port\s+\d+') { $new[$i] = "Port $Port"; $found = $true }
+    }
+    if (-not $found) {
+        $idx = -1
+        for ($i = 0; $i -lt $new.Count; $i++) { if ($new[$i] -match '^\s*Match\s+') { $idx = $i; break } }
+        if ($idx -eq 0)     { $new = @("Port $Port") + @($new) }
+        elseif ($idx -gt 0) { $new = @($new[0..($idx-1)]) + "Port $Port" + @($new[$idx..($new.Count-1)]) }
+        else                { $new += "Port $Port" }
+    }
+    $newText = $new -join $nl
+    if ($newText -eq $raw) { return $false }
+
+    Copy-Item -LiteralPath $CfgPath -Destination ("$CfgPath.bak-{0}" -f (Get-Date -Format yyyyMMdd-HHmmss)) -Force
+    Remove-OldBackup -BasePath $CfgPath -Keep 3
+    [IO.File]::WriteAllText($CfgPath, $newText, $enc)
+    return $true
+}
+
+# SecureString -> 明文（用后立即 FreeBSTR，避免非托管内存泄漏）
+function Get-PlainText {
+    param([Security.SecureString]$Secure)
+    $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secure)
+    try { return [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
+    finally { [System.Runtime.InteropServices.Marshal]::FreeBSTR($bstr) }
+}
+
+function Get-RandomPassword {
+    $chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%'
+    -join (1..16 | ForEach-Object { $chars[(Get-Random -Maximum $chars.Length)] })
+}
+
+# 取得账号口令：显式传入 > 交互输入（两次确认）> 非交互随机生成
+function Get-Password {
+    param([string]$Provided)
+    if ($Provided) { return $Provided }
+    if ($script:Interactive) {
+        Write-Host "请输入密码（不显示）:" -NoNewline
+        $s1 = Read-Host -AsSecureString
+        Write-Host "再次输入:" -NoNewline
+        $s2 = Read-Host -AsSecureString
+        $p1 = Get-PlainText $s1; $p2 = Get-PlainText $s2
+        if (-not $p1 -or $p1 -ne $p2) { throw "密码为空或两次不一致" }
+        return $p1
+    }
+    $rp = Get-RandomPassword
+    $script:RandomPassword = $rp
+    return $rp
+}
+
+# 列出可用于 SSH 登录的本地账号（启用状态 + 是否管理员）。
+# v8: 原实现解析 `net user` 的多列文本、正则里找 Active/Passive 字样 —— 实测在真实输出上
+#     0 命中（net user 无参数时只输出 3 列并排的用户名，没有状态列），整段一直是死代码，
+#     从未打印过任何账号。改用 Get-LocalUser + 按 SID 取管理员组，快速且不受系统语言影响。
+function Get-UsableAccounts {
+    $admins = @()
+    try {
+        $admins = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { $_.Name })
+    } catch { }
+    $skip = @('Administrator', 'Guest', 'DefaultAccount', 'WDAGUtilityAccount')
+    $rows = @()
+    foreach ($u in @(Get-LocalUser -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        if ($skip -contains $u.Name) { continue }
+        $isAdmin = ($admins -contains $u.Name) -or ($admins -contains "$env:COMPUTERNAME\$($u.Name)")
+        $rows += [pscustomobject]@{
+            Name    = $u.Name
+            Enabled = [bool]$u.Enabled
+            IsAdmin = $isAdmin
+            Line    = ("{0,-20} {1,-6} {2}" -f $u.Name,
+                       $(if ($u.Enabled) { '已启用' } else { '已禁用' }),
+                       $(if ($isAdmin) { '管理员' } else { '普通用户' }))
+        }
+    }
+    return $rows
+}
+
+# 把 .ssh 目录与 authorized_keys 的 ACL 统一成「账号本人 + SYSTEM + Administrators」。
+# 平台事实 2：缺 SYSTEM/Administrators 读权限时 sshd 读不到公钥。
+# v8.1：
+#   a) 授予对象改用 **SID** 而非名字 —— 名字解析一旦失败（域账号/机器改名/策略拦截），
+#      icacls 会让你自己也被锁在 .ssh 外面（实测：DACL 留空 → 属主自己都读不了）；
+#   b) 每条命令都看退出码 + 回读验收，失败就返回 $false 并报错，不再静默假成功；
+#   c) 删掉 $AccountName 含 '\' 的死分支（按 SID 后不再需要）。
+# 返回 $true 表示两个对象的 ACL 均已回读确认达标。
+function Set-SshUserFileAcl {
+    param(
+        [Parameter(Mandatory)][string]$AccountName,
+        [Parameter(Mandatory)][string]$SshDir,
+        [string]$KeysFile = ''
+    )
+    $userSid = $null
+    try { $userSid = (Get-LocalUser -Name $AccountName -ErrorAction Stop).SID.Value } catch { }
+    if (-not $userSid) {
+        try { $userSid = (New-Object Security.Principal.NTAccount("$env:COMPUTERNAME\$AccountName")).Translate([Security.Principal.SecurityIdentifier]).Value } catch { }
+    }
+    if (-not $userSid) {
+        Write-Err "无法解析账号 $AccountName 的 SID，已跳过 ACL 设置（否则会把该账号锁在 .ssh 外面）"
+        return $false
+    }
+
+    $ok = $true
+    $targets = @(@{ Path = $SshDir; IsDir = $true })
+    if ($KeysFile) { $targets += @{ Path = $KeysFile; IsDir = $false } }
+    foreach ($t in $targets) {
+        $path = $t.Path
+        if (-not $path) { continue }
+        if (-not (Test-Path -LiteralPath $path)) {
+            if ($t.IsDir) { $ok = $false; Write-Err "ACL 目标目录不存在: $path" }
+            continue
+        }
+        # v8.1: 精确重建 DACL（断继承且不保留副本，只留三条），再用回读验收
+        $null = Set-AclExact -Path $path -SidList @($userSid, 'S-1-5-18', 'S-1-5-32-544') -IsDir:$t.IsDir
+
+        # 回读验收：三条 Allow 必须都在，且不得留 Deny
+        $need = @($userSid, 'S-1-5-18', 'S-1-5-32-544')
+        $got = @{}
+        $hasDeny = $false
+        try {
+            foreach ($ace in @((Get-Acl -LiteralPath $path).Access)) {
+                if ($ace.AccessControlType -ne 'Allow') { $hasDeny = $true; continue }
+                $sid = $null
+                try { $sid = $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { $hasDeny = $true; continue }
+                $got[$sid] = $true
+            }
+        } catch { $hasDeny = $true }
+        $missing = @($need | Where-Object { -not $got[$_] })
+        if ($hasDeny -or $missing.Count) {
+            $ok = $false
+            Write-Err "ACL 未生效: $path（缺少: $($missing -join ',')；存在 Deny/异常: $hasDeny）"
+            Write-Host "    sshd 将无法读取该路径下的 authorized_keys（密钥登录会报 Permission denied）" -ForegroundColor DarkYellow
+        }
+    }
+    return $ok
+}
+
+# 直接建 TCP 连接判断端口是否可达。
+# v8: 取代 Test-NetConnection —— 后者要先加载 NetTCPIP 模块，实测单次 1.2-2.0 秒；
+#     TcpClient 直连是毫秒级，且不依赖该模块（Server Core / 精简镜像上可能没有）。
+function Test-TcpPort {
+    param([string]$Target = '127.0.0.1', [int]$Port = 22, [int]$TimeoutMs = 1500)
+    $c = New-Object System.Net.Sockets.TcpClient
+    $iar = $null
+    try {
+        $iar = $c.BeginConnect($Target, $Port, $null, $null)
+        if (-not $iar.AsyncWaitHandle.WaitOne($TimeoutMs)) { return $false }
+        try { $c.EndConnect($iar) } catch { return $false }
+        return $true
+    } catch { return $false }
+    finally {
+        # v8.1: 超时路径也必须释放 —— 原来 30 次超时会稳定泄漏 30 个等待句柄（实测）
+        try { if ($iar) { $iar.AsyncWaitHandle.Close() } } catch { }
+        try { $c.Close() } catch { }
+    }
+}
+
+# 注册 sshd 服务。原实现同一段 sc create 在 3 处重复（离线负载 / GitHub 路径 / 第 6 步），
+# 这里合并。路径含空格时走 cmd 静态串 —— pwsh7 会把内嵌引号转义成字面 \" 传给 sc.exe，
+# 只有 cmd 分支能稳定保住引号（串内无用户输入，无注入面）。
+function Register-SshdService {
+    param([Parameter(Mandatory)][string]$SshdExe)
+    if (Get-Service -Name sshd -ErrorAction SilentlyContinue) { return $true }
+    if ($SshdExe -match '\s') {
+        & cmd.exe /c ('sc.exe create sshd binPath= "' + $SshdExe + '" start= auto DisplayName= "OpenSSH SSH Server"') 2>&1 | Out-Null
+    } else {
+        & sc.exe create sshd binPath= $SshdExe start= auto DisplayName= 'OpenSSH SSH Server' obj= LocalSystem 2>&1 | Out-Null
+    }
+    Log "sc create sshd exit=$LASTEXITCODE"
+    return [bool](Get-Service -Name sshd -ErrorAction SilentlyContinue)
+}
+
+# 打印本机所有主机密钥的指纹（方便客户端核对 known_hosts）。
+# v8: 原来写死只查 ssh_host_ed25519_key，密钥集不含 ed25519 时什么也不显示。
+function Get-HostKeyFingerprints {
+    $dir = Join-Path $env:ProgramData 'ssh'
+    $kg  = Get-SshKeygenPath
+    $out = @()
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter 'ssh_host_*_key.pub' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        # try/catch 必不可少：Windows PowerShell 5.1 会把原生 stderr 包装成
+        # ErrorRecord，调用方 EAP=Stop 时会直接抛异常。
+        try {
+            $o = ((& $kg -lf $f.FullName 2>&1 | ForEach-Object { "$_" }) -join ' ').Trim()
+        } catch { $o = '' }
+        # 只接受真正的指纹行（"<bits> <fingerprint> <comment> (<type>)"）。
+        # 非提权运行时 ssh-keygen 会报 "Permission denied"（主机密钥 ACL 只给 SYSTEM+
+        # Administrators，这是期望状态）—— 报错文本绝不能当指纹打印出去。
+        if ($LASTEXITCODE -eq 0 -and $o -match '^\d+\s+\S+') { $out += $o }
+    }
+    return $out
+}
+
+#endregion ===== 函数 =====
+
+#region ===== 主流程 =====
+
 if ($Help) { Get-Help $PSCommandPath -Detailed; exit 0 }
 
 if ($Port -lt 1 -or $Port -gt 65535) { Write-Err "无效端口: $Port"; exit 2 }
@@ -1254,7 +1198,7 @@ if ($script:IsResumeRun) {
 if (-not $isAdmin -and -not $Preflight -and ($Uninstall -or -not $ClientOnly)) {
     Write-Err "服务端安装需要管理员权限。"
     Write-Err "请右键 setup-ssh.bat -> 以管理员身份运行，或执行："
-    Write-Err '  Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File \"' + $PSCommandPath + '\""'
+    Write-Host ('  Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File ""{0}"""' -f $PSCommandPath) -ForegroundColor DarkGray
     exit 1
 }
 
@@ -1265,24 +1209,34 @@ $script:UserReady      = ""
 $script:SshDir         = Join-Path $env:USERPROFILE '.ssh'
 $script:CfgPath        = Join-Path $env:ProgramData 'ssh\sshd_config'
 $script:NeedsRebootForStaged = $false
-$offline = $false
-$probeOffline = $false
-$payloadInfo = $null
+$script:VerifyFailed   = $false    # v8.1: 第 8 步自检失败时置位 -> 退出码非 0，不再一味 exit 0
 
 # v7.1: 记录本次显式传入的参数，供 -RebootNow 注册的续跑任务原样透传
 # （原实现只带 -ResumeAfterReboot，-Port / -AddSshUser 等在重启后全部丢失）
-$script:ForwardArgs = (@(
-    foreach ($__k in @($PSBoundParameters.Keys)) {
-        if ($__k -in @('RebootNow', 'ResumeAfterReboot', 'Help')) { continue }
-        $__v = $PSBoundParameters[$__k]
-        if ($__v -is [switch]) { if ($__v.IsPresent) { "-$__k" } }
-        elseif ($__v -is [int]) { "-$__k $__v" }
-        elseif ($__v -is [string] -and $__v) { "-$__k `"$($__v -replace '"', '\"')`"" }
+$__fwd = @()
+$__fwdLog = @()
+foreach ($__k in @($PSBoundParameters.Keys)) {
+    if ($__k -in @('RebootNow', 'ResumeAfterReboot', 'Help')) { continue }
+    $__v = $PSBoundParameters[$__k]
+    if ($__v -is [switch]) {
+        if ($__v.IsPresent) { $__fwd += "-$__k"; $__fwdLog += "-$__k" }
+    } elseif ($__v -is [int]) {
+        $__fwd += "-$__k $__v"; $__fwdLog += "-$__k $__v"
+    } elseif ($__v -is [string] -and $__v) {
+        $__s = $__v
+        # 值尾部若是反斜杠，会把闭合引号吃掉（-PackagePath "D:\pkg\" → 收到 D:\pkg"），先补一个
+        if ($__s -match '\\$') { $__s = $__s + '\' }
+        $__fwd += "-$__k `"$($__s -replace '"', '\"')`""
+        # v8.1: 日志脱敏 —— 口令绝不落盘（续跑任务仍用真实值，那部分在 $__fwd 里）
+        if ($__k -match 'Password$') { $__fwdLog += "-$__k <已隐去>" }
+        elseif ($__k -eq 'CreateUser' -and $__v -match ':') { $__fwdLog += "-$__k `"$($__v.Split(':')[0]):<已隐去>`"" }
+        else { $__fwdLog += "-$__k `"$__v`"" }
     }
-) -join ' ')
-Log "forward args for reboot-resume: [$($script:ForwardArgs)]"
+}
+$script:ForwardArgs = ($__fwd -join ' ')
+Log "forward args for reboot-resume: [$($__fwdLog -join ' ')]"
 
-Log "===== setup-ssh v7.7 start (admin=$isAdmin clientOnly=$ClientOnly resume=$script:IsResumeRun addSshUser=$AddSshUser) ====="
+Log "===== setup-ssh v8.3 start (admin=$isAdmin clientOnly=$ClientOnly resume=$script:IsResumeRun addSshUser=$AddSshUser preferOffline=$PreferOffline) ====="
 
 # ============================================================
 # 步骤 1/8: 环境预检
@@ -1336,7 +1290,8 @@ if ($Preflight -or $Uninstall) {
         $svcReg = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\sshd' -ErrorAction SilentlyContinue
         if ($svcReg) { Write-Host ("服务 ImagePath: " + $svcReg.ImagePath) }
         Write-Host ("sshd_config: " + $(if (Test-Path $script:CfgPath) { '存在' } else { '缺失' }))
-        Write-Host ("客户端 ssh: " + (Get-Command ssh.exe -ErrorAction SilentlyContinue).Source)
+        $sshCli = Get-Command ssh.exe -ErrorAction SilentlyContinue
+        Write-Host ("客户端 ssh: " + $(if ($sshCli) { $sshCli.Source } else { '缺失' }))
         Write-Host ("用户密钥目录: " + $(if (Test-Path $script:SshDir) { '存在' } else { '缺失' }))
         Write-Host "预检完成（只读，未做任何修改）"
     } else {
@@ -1355,7 +1310,7 @@ if ($Preflight -or $Uninstall) {
             } catch { Write-Warn "删除服务时出现问题: $($_.Exception.Message)" }
         } else { Write-Host "sshd 服务不存在，跳过" }
 
-        foreach ($f in @('C:\ProgramData\ssh\administrators_authorized_keys')) {
+        foreach ($f in @((Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'))) {
             if (Test-Path $f) { Remove-Item $f -Force; Write-Ok "已删除 $f" }
         }
         Write-Warn "未删除 C:\ProgramData\ssh 下的主机密钥与配置（便于重装复用）。"
@@ -1392,6 +1347,40 @@ if ($ClientOnly) {
     $installMode = ""
     Log "install begin: capState=$capState sshdOnDisk=$onDisk rebootPending=$($script:RebootPending)"
 
+    # v7: -PreferOffline —— 全新/无网环境优先用本地离线负载（成功则跳过全部联网路径）
+    # v7.1: 若组件已暂存待重启（InstallPending），优先走重启落地，不抢装
+    if ($PreferOffline -and -not $installed -and $capState -ne 'InstallPending') {
+        $payload = Resolve-OfflinePayload -ExplicitPath $PackagePath
+        if ($payload) {
+            Write-Host "    -PreferOffline：使用本地离线负载 $payload"
+            $pExe = Install-FromPayload -PayloadDir $payload -TrustPayload:([bool]$PackagePath)
+            if ($pExe) {
+                $sshdExe = $pExe; $installed = $true; $installMode = "本地离线包"
+                Write-Ok "安装成功（本地离线包）-> $pExe"
+            } else {
+                Write-Err "本地离线负载安装失败（原因见上）。-PreferOffline 仍将尝试联网链路，但无网机器到这里就装不上了。"
+                Write-Host "    常见原因: 包内 sshd.exe 无 Microsoft 签名（被安全闸门拒收）/ 文件损坏 / 版本不匹配。" -ForegroundColor DarkYellow
+                Write-Host "    处置: 若确认包来源可信，用 -PackagePath 显式指定（=人工确认，跳过签名校验）：" -ForegroundColor DarkYellow
+                Write-Host "        setup-ssh.bat -PreferOffline -PackagePath `"<zip 或含 sshd.exe 的目录>`"" -ForegroundColor White
+                Write-Host "    或在任一已装好 OpenSSH Server 的机器上以管理员运行 OpenSSH-Offline-Bundle\Build-Bundle.ps1 重新采集负载。" -ForegroundColor DarkYellow
+            }
+        } else {
+            Write-Err "-PreferOffline 已指定，但没找到可用的本地离线负载（脚本目录需含 OpenSSH-Offline-Bundle.zip 或 payload 目录）"
+            if ($script:PayloadRejects.Count) {
+                Write-Host "    已找到候选，但全部不可用：" -ForegroundColor DarkYellow
+                foreach ($r in $script:PayloadRejects) { Write-Host ("      - " + $r) -ForegroundColor DarkYellow }
+                Write-Host "    处置 A: 用可信包显式指定（=人工确认，跳过签名校验）:" -ForegroundColor DarkYellow
+                Write-Host "        setup-ssh.bat -PreferOffline -PackagePath `"<zip 或含 sshd.exe 的目录>`"" -ForegroundColor White
+                Write-Host "    处置 B: 在任一已装好 OpenSSH Server 的机器上以管理员重采集负载" -ForegroundColor DarkYellow
+                Write-Host "        （v8.3 起 Build-Bundle.ps1 打包前自校验签名，未签名直接拒绝打包）:" -ForegroundColor DarkYellow
+                Write-Host "        OpenSSH-Offline-Bundle\Build-Bundle.ps1" -ForegroundColor White
+            } else {
+                Write-Host "    目录里没有 OpenSSH-Offline-Bundle.zip / payload 目录。" -ForegroundColor DarkYellow
+            }
+            Write-Host "    回退常规链路（Windows Update / DISM / winget / GitHub）..." -ForegroundColor DarkYellow
+        }
+    }
+
     if ($installed) {
         Write-Ok "OpenSSH Server 已安装：$sshdExe"
         $svcChk = Get-Service sshd -ErrorAction SilentlyContinue
@@ -1406,73 +1395,26 @@ if ($ClientOnly) {
         $script:NeedsRebootForStaged = $true
     } else {
 
-        # v7.7: 联网快速探测（DNS + TCP 443，DNS/TCP 各 2s）。离线机上
-        # Add-WindowsCapability/DISM 报 0x80240438、winget 0x8A15000F、
-        # GitHub 直接解析失败 —— 必然失败且耗时，提前判定并绕开。
-        # 注意：探测只是启发式（系统代理 / WSUS 环境可能直连不通但更新可用），
-        # 因此只在“确实有本地包可先用”时跳过联网路径；无包/包失败都回到联网链路。
-        $netWU = Test-HostReachable -Name 'www.microsoft.com'
-        $netGH = Test-HostReachable -Name 'github.com'
-        $probeOffline = (-not $netWU.Ok -and -not $netGH.Ok)
-        $offline = $probeOffline
-        Write-Host ("    网络: Windows Update {0} / GitHub {1}" -f (Format-HostReach $netWU), (Format-HostReach $netGH))
-        Log ("net probe: WU dns={0} tcp={1}; GH dns={2} tcp={3}" -f $netWU.Dns, $netWU.Tcp, $netGH.Dns, $netGH.Tcp)
-
-        # v7.7: 离线包只解析/解压一次（原 -PreferOffline 与 2.5 各解压一遍）
-        $payloadInfo = Resolve-OfflinePayload -ExplicitPath $PackagePath
-        if ($payloadInfo) { Write-Host ("    离线包: {0}（{1}）" -f $payloadInfo.Dir, $payloadInfo.Source) }
-        if ($PreferOffline -and -not $payloadInfo) {
-            Write-Warn "-PreferOffline 已指定，但未找到本地离线包，回退常规链路"
-        }
-        if ($offline -and -not $payloadInfo) {
-            Write-Warn "网络探测显示离线，且未找到本地离线包；继续尝试联网安装路径（系统代理/WSUS 环境可能仍可用）"
-            $offline = $false
-        }
-        $payloadTried = $false
-        if ($offline) { Write-Host "    探测到完全离线：优先使用本地离线包（失败再尝试联网）" -ForegroundColor DarkGray }
-
-        # v7.7: 离线（或 -PreferOffline）时先装本地包；成功则整个联网降级链都不再执行
-        if ($payloadInfo -and ($PreferOffline -or $offline)) {
-            Write-Host "    优先使用本地离线负载..."
-            $payloadTried = $true
-            $pExe = Install-FromPayload -PayloadDir $payloadInfo.Dir -PackageTrusted:$payloadInfo.FromPackage `
-                        -TrustPayload:([bool]$PackagePath) -ExtractRoot $payloadInfo.ExtractRoot
-            if ($pExe) {
-                $sshdExe = $pExe; $installed = $true; $installMode = "本地离线包"
-                Write-Ok "安装成功（本地离线包）-> $pExe"
-            } else {
-                Write-Warn "本地离线负载安装未成功，改为继续尝试常规联网链路"
-                $offline = $false
-            }
-        }
-
         # --- 降级 1: Add-WindowsCapability ---
-        if (-not $installed) {
-            if ($script:RebootPending) {
-                Write-Warn "跳过 Add-WindowsCapability（存在待重启标记，大概率失败）"
-            } elseif ($offline -and -not $netWU.Ok) {
-                Write-Warn "跳过 Add-WindowsCapability（Windows Update $(Format-HostReach $netWU)）"
-            } else {
-                try {
-                    Show-Progress2 -Activity "安装 OpenSSH Server" -Status "从 Windows Update 获取组件 ..."
-                    if ($cap) { $cap | Add-WindowsCapability -Online -ErrorAction Stop | Out-Null }
-                    else { Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop | Out-Null }
-                    Stop-Progress2 -Activity "安装 OpenSSH Server"
-                    $installed = (Test-Path $sshdExe)
-                    if ($installed) { $installMode = "Add-WindowsCapability"; Write-Ok "安装成功（Add-WindowsCapability）" }
-                } catch {
-                    Stop-Progress2 -Activity "安装 OpenSSH Server"
-                    $hint = Get-ErrorHint $($_.Exception.Message)
-                    Write-Warn ("Add-WindowsCapability 失败: " + $_.Exception.Message + $(if ($hint) { "（$hint）" } else { '' }))
-                    Log "Add-WindowsCapability failed: $($_.Exception.Message)"
-                }
+        if ($script:RebootPending) {
+            Write-Warn "跳过 Add-WindowsCapability（存在待重启标记，大概率失败）"
+        } else {
+            try {
+                Show-Progress2 -Activity "安装 OpenSSH Server" -Status "从 Windows Update 获取组件 ..."
+                if ($cap) { $cap | Add-WindowsCapability -Online -ErrorAction Stop | Out-Null }
+                else { Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop | Out-Null }
+                Stop-Progress2 -Activity "安装 OpenSSH Server"
+                $installed = (Test-Path $sshdExe)
+                if ($installed) { $installMode = "Add-WindowsCapability"; Write-Ok "安装成功（Add-WindowsCapability）" }
+            } catch {
+                Stop-Progress2 -Activity "安装 OpenSSH Server"
+                Write-Warn "Add-WindowsCapability 失败: $($_.Exception.Message)"
+                Log "Add-WindowsCapability failed: $($_.Exception.Message)"
             }
         }
 
         # --- 降级 2: DISM ---
-        if (-not $installed -and $offline -and -not $netWU.Ok) {
-            Write-Host "    跳过 DISM（Windows Update $(Format-HostReach $netWU)）" -ForegroundColor DarkGray
-        } elseif (-not $installed) {
+        if (-not $installed) {
             try {
                 Write-Host "    尝试 DISM /Add-Capability ..."
                 $d = & dism.exe /Online /Add-Capability /CapabilityName:OpenSSH.Server~~~~0.0.1.0 2>&1
@@ -1487,31 +1429,29 @@ if ($ClientOnly) {
                         Write-Warn "DISM 报告成功，但文件需重启后才落地（暂存完成）"
                         $script:NeedsRebootForStaged = $true
                     }
-                } else {
-                    $codeHex = Format-Win32Code $code
-                    $hint = Get-ErrorHint ("$code $codeHex " + (($d | Out-String)))
-                    Write-Warn ("DISM 返回 $code ($codeHex)" + $(if ($hint) { "：$hint" } else { '' }))
-                }
+                } else { Write-Warn "DISM 返回 $code" }
             } catch { Write-Warn "DISM 调用异常: $($_.Exception.Message)" }
         }
 
         # --- 降级 2.5 (v7): 本地离线负载 ---
         # 全新系统常无外网（或被墙）：WU/DISM 与 winget/GitHub 全链路都会失败，
         # 脚本目录带离线包（OpenSSH-Offline-Bundle.zip / payload 目录）时在此离线完成安装。
-        if (-not $installed -and -not $script:NeedsRebootForStaged -and -not $payloadTried -and $payloadInfo) {
-            Write-Host "    尝试本地离线负载安装（$($payloadInfo.Dir)）..."
-            $pExe = Install-FromPayload -PayloadDir $payloadInfo.Dir -PackageTrusted:$payloadInfo.FromPackage `
-                        -TrustPayload:([bool]$PackagePath) -ExtractRoot $payloadInfo.ExtractRoot
-            if ($pExe) {
-                $sshdExe = $pExe; $installed = $true; $installMode = "本地离线包"
-                Write-Ok "安装成功（本地离线包）-> $pExe"
-            } else {
-                Write-Warn "本地离线负载安装未成功（继续后续降级）"
+        if (-not $installed -and -not $script:NeedsRebootForStaged) {
+            $payload = Resolve-OfflinePayload -ExplicitPath $PackagePath
+            if ($payload) {
+                Write-Host "    尝试本地离线负载安装（$payload）..."
+                $pExe = Install-FromPayload -PayloadDir $payload -TrustPayload:([bool]$PackagePath)
+                if ($pExe) {
+                    $sshdExe = $pExe; $installed = $true; $installMode = "本地离线包"
+                    Write-Ok "安装成功（本地离线包）-> $pExe"
+                } else {
+                    Write-Warn "本地离线负载安装未成功（继续后续降级）"
+                }
             }
         }
 
         # --- 降级 3: winget ---
-        if (-not $installed -and -not $script:NeedsRebootForStaged -and -not $offline -and (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
+        if (-not $installed -and -not $script:NeedsRebootForStaged -and (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
             # v3 修复：真实包 ID 是 Microsoft.OpenSSH.Preview（旧代码写的 .Beta 不存在）
             foreach ($pkgId in @('Microsoft.OpenSSH.Preview', 'Microsoft.OpenSSH.Beta')) {
                 if ($installed) { break }
@@ -1527,20 +1467,14 @@ if ($ClientOnly) {
                         $sshdExe = $afterW
                         $installMode = "winget"; $installed = $true; Write-Ok "安装成功（winget: $pkgId）-> $afterW"
                     } else {
-                        $wHex = Format-Win32Code $wcode
-                        $hint = Get-ErrorHint ("$wcode $wHex " + (($w | Out-String)))
-                        Write-Warn ("winget $pkgId 未成功（exit=$wcode $wHex）" + $(if ($hint) { "：$hint" } else { '' }))
+                        Write-Warn "winget $pkgId 未成功（exit=$wcode）"
                     }
                 } catch { Write-Warn "winget 调用异常: $($_.Exception.Message)" }
             }
         }
 
         # --- 降级 4: GitHub 离线包 ---
-        $ghSkip = ($offline -and -not $netGH.Ok)
-        if (-not $installed -and -not $script:NeedsRebootForStaged -and $ghSkip) {
-            Write-Warn "跳过 GitHub 官方离线包（GitHub $(Format-HostReach $netGH)）"
-        }
-        if (-not $installed -and -not $script:NeedsRebootForStaged -and -not $ghSkip) {
+        if (-not $installed -and -not $script:NeedsRebootForStaged) {
             try {
                 Write-Host "    尝试 GitHub 官方离线包（Win32-OpenSSH-Portable）..."
                 # v3 修复：原代码 tag 'V_9_5_p2_Labs' 是错的（404）。
@@ -1575,8 +1509,7 @@ if ($ClientOnly) {
                         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $setupScript 2>&1 | Out-Null
                         Log "ran install-sshd.ps1 (exit=$LASTEXITCODE)"
                     } else {
-                        # v7.1: 静态串走 cmd（Program Files 路径含空格；无用户输入，无注入面）
-                        & cmd.exe /c ('sc.exe create sshd binPath= "' + $dst + '\sshd.exe" start= auto DisplayName= "OpenSSH SSH Server"') 2>&1 | Out-Null
+                        $null = Register-SshdService -SshdExe (Join-Path $dst 'sshd.exe')
                     }
                     # v5 修复：同样不能再拿 System32 的路径判断成败
                     $afterDl = Get-SshdExePath
@@ -1587,17 +1520,8 @@ if ($ClientOnly) {
                         Write-Ok "安装成功（离线包 + 官方 install-sshd.ps1）-> $afterDl"
                     }
                 }
-            } catch {
-                $hint = Get-ErrorHint $($_.Exception.Message)
-                Write-Warn ("离线包安装失败: " + $_.Exception.Message + $(if ($hint) { "（$hint）" } else { '' }))
-            }
+            } catch { Write-Warn "离线包安装失败: $($_.Exception.Message)" }
         }
-    }
-
-    # v7.7: 离线包在联网路径成功时会话内不再使用 —— 清理提前解压的临时目录
-    if ($payloadInfo -and $payloadInfo.ExtractRoot -and (Test-Path -LiteralPath $payloadInfo.ExtractRoot)) {
-        Remove-Item -LiteralPath $payloadInfo.ExtractRoot -Recurse -Force -ErrorAction SilentlyContinue
-        Log "offline payload temp cleaned: $($payloadInfo.ExtractRoot)"
     }
 
     # v3: 暂存待重启的情形单独处理 —— 引导重启并注册自动续跑
@@ -1643,11 +1567,6 @@ if ($ClientOnly) {
 
     if (-not (Test-Path $sshdExe)) {
         Write-Err "OpenSSH Server 安装失败，所有降级路径均未成功。"
-        if ($probeOffline) {
-            Write-Host "  0. 网络探测显示 Windows Update / GitHub 均不可达：如确有离线包请用 -PackagePath 指定" -ForegroundColor DarkYellow
-            Write-Host "       setup-ssh.bat -PackagePath <OpenSSH-Offline-Bundle.zip 路径>" -ForegroundColor DarkGray
-            Write-Host "       或将 OpenSSH-Offline-Bundle.zip 放到脚本同目录；代理/WSUS 环境可忽略此探测" -ForegroundColor DarkGray
-        }
         Write-Err "建议按顺序排查："
         Write-Host "  1. 重启系统后重试（当前 RebootPending=$($script:RebootPending)）" -ForegroundColor DarkGray
         Write-Host "  2. 手动: Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0" -ForegroundColor DarkGray
@@ -1664,54 +1583,11 @@ if ($ClientOnly) {
     # ========================================================
     Show-Step -Title "配置 sshd（主机密钥 + sshd_config）" -Expect "几秒" -Hint "校验前补齐主机密钥；配置正确且已备份"
 
-    function Set-SshdPort {
-        param([int]$Port, [string]$CfgPath)
-        $dir = Split-Path $CfgPath
-        if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-
-        if (-not (Test-Path $CfgPath)) {
-            Write-Warn "未找到 sshd_config，创建标准默认配置"
-            @(
-                "# OpenSSH Server config (created by setup-ssh.ps1 v4)",
-                "Port $Port",
-                "",
-                "# 认证设置",
-                "PasswordAuthentication yes",
-                "PubkeyAuthentication yes",
-                "",
-                "# v4 修复：不使用 Match Group administrators 块。",
-                "# 本机实测该块会让鉴权子进程访问冲突崩溃（OpenSSH 9.5.6.2 与 10.0p2 均复现），",
-                "# 因此统一走用户级 ~/.ssh/authorized_keys。",
-                "AuthorizedKeysFile .ssh/authorized_keys",
-                "",
-                "# v4 关键：authorized_keys 及其 .ssh 目录必须给 SYSTEM 与 Administrators 读权限。",
-                "# Windows 上 sshd 的鉴权子进程以特权身份读取该文件，而 SYSTEM 不像 Linux root",
-                "# 那样绕过文件 ACL —— ACL 只给用户本人时，sshd 读不到文件，会报",
-                "# 'Permission denied (publickey)'，即使密钥就写在里面。",
-                "",
-                "Subsystem sftp sftp-server.exe"
-            ) | Set-Content -LiteralPath $CfgPath -Encoding ascii
-            return
-        }
-
-        Copy-Item -LiteralPath $CfgPath -Destination ("$CfgPath.bak-{0}" -f (Get-Date -Format yyyyMMdd-HHmmss)) -Force
-        Remove-OldBackup -BasePath $CfgPath -Keep 3   # v5: 只保留最近 3 份，避免反复运行堆满目录
-        $lines = @(Get-Content -LiteralPath $CfgPath)
-        $found = $false
-        for ($i = 0; $i -lt $lines.Count; $i++) {
-            if ($lines[$i] -match '^\s*Port\s+\d+') { $lines[$i] = "Port $Port"; $found = $true }
-        }
-        if (-not $found) {
-            $idx = -1
-            for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^\s*Match\s+') { $idx = $i; break } }
-            if ($idx -ge 0 -and $idx -gt 0) { $lines = @($lines[0..($idx-1)]) + "Port $Port" + @($lines[$idx..($lines.Count-1)]) }
-            else { $lines += "Port $Port" }
-        }
-        $lines | Set-Content -LiteralPath $CfgPath -Encoding ascii
+    if (Set-SshdPort -Port $Port -CfgPath $script:CfgPath) {
+        Write-Ok "sshd 监听端口已设为 $Port（原配置已备份）"
+    } else {
+        Write-Ok "sshd 监听端口已是 $Port（配置未变更，未重写）"
     }
-
-    Set-SshdPort -Port $Port -CfgPath $script:CfgPath
-    Write-Ok "sshd 监听端口设置为 $Port（原配置已备份）"
 
     # v6.1: 全新安装死锁修复 —— 见文件头 v6 修复【9】。
     # sshd -t 校验要求主机密钥已存在；密钥本在服务首次启动时才自动生成，
@@ -1730,6 +1606,12 @@ if ($ClientOnly) {
             if (Test-Path -LiteralPath $kp) {
                 $c = Get-PrivateKeyCipher $kp
                 if ($c -eq 'none') { continue }   # 正常密钥跳过
+                # v8.1: 读不到 ≠ 密钥坏了。读不到说明 ACL 有问题；此处绝不能改名/删除，
+                #       否则会把还能用的主机密钥干掉。（ACL 已在上面修过，这里只报告）
+                if ($c -eq 'unreadable') {
+                    Write-Warn "主机密钥 $($hk.f) 读不到（ACL 问题），跳过密钥格式检查；请以管理员运行并检查该文件 ACL"
+                    continue
+                }
                 # v7.1: 非 OPENSSH 新格式时，识别加密 PEM（sshd 同样加载不了）；未加密 PEM 保守跳过
                 if (-not $c) {
                     if (-not (Test-PrivateKeyEncryptedPem $kp)) { continue }
@@ -1750,15 +1632,31 @@ if ($ClientOnly) {
         }
     } catch { Write-Warn "补齐主机密钥失败: $($_.Exception.Message)" }
 
+    # v8.1: 主机密钥 ACL 规范化必须排在 sshd -t 之前 —— 否则"密钥全部读不到"时
+    #   sshd -t 先失败、被报成"语法校验失败"并 exit 1，ACL 修复永远执行不到。
+    $null = Ensure-SshDataAcls -DataDir (Join-Path $env:ProgramData 'ssh') -CfgPath $script:CfgPath
+
     # v5 新增：写完配置立刻做语法校验（本机排查时正是靠 sshd -t 才定位到配置问题）
     try {
         $tOut = & $sshdExe -t 2>&1 | Out-String
         if ($LASTEXITCODE -eq 0) {
             Write-Ok "sshd_config 语法校验通过（sshd -t）"
         } else {
-            Write-Err "sshd_config 语法校验失败（sshd -t 退出码 $LASTEXITCODE）："
-            ($tOut.Trim() -split "`r?`n") | ForEach-Object { Write-Host "      $_" -ForegroundColor Red }
-            Log "sshd -t failed: $($tOut.Trim())"
+            # v8.1: 按输出分流 —— 这一条最常见的原因不是语法，而是主机密钥加载失败
+            $tText = $tOut.Trim()
+            $isKeyProblem = ($tText -match 'Bad permissions|UNPROTECTED PRIVATE KEY FILE|Unable to load host key|no hostkeys available')
+            if ($isKeyProblem) {
+                Write-Err "sshd -t 失败：主机密钥加载不了（不是配置语法问题）"
+                ($tText -split "`r?`n") | Where-Object { $_ -match 'Try removing permissions|Bad permissions|Unable to load host key|no hostkeys' } |
+                    Select-Object -Unique | ForEach-Object { Write-Host "      $($_.Trim())" -ForegroundColor Red }
+                Write-Host "      含义：sshd 以 SYSTEM 加载私钥失败。私钥 ACL 只能含 SYSTEM + Administrators，" -ForegroundColor DarkYellow
+                Write-Host "            owner 也必须是其中之一（见 CHANGELOG 平台事实 1）。" -ForegroundColor DarkYellow
+                Write-Host "      一键修复：fix-sshd-keys.cmd" -ForegroundColor DarkYellow
+            } else {
+                Write-Err "sshd_config 语法校验失败（sshd -t 退出码 $LASTEXITCODE）："
+                ($tText -split "`r?`n") | ForEach-Object { Write-Host "      $_" -ForegroundColor Red }
+            }
+            Log "sshd -t failed: $tText"
             End-Step
             exit 1
         }
@@ -1784,21 +1682,21 @@ if ($ClientOnly) {
 
     # 防止旧的 administrators_authorized_keys 与 Match 块残留引发崩溃
     # （v6: 从 NoKeygen/公钥存在性的嵌套里提出，改为始终执行）
-    if (Test-Path $script:CfgPath) {
-        $cfgTxt = Get-Content -LiteralPath $script:CfgPath -Raw
+    if (Test-Path -LiteralPath $script:CfgPath) {
+        # v8.1: 按文件自己的编码读写（原来 Get-Content 无 -Encoding + Set-Content -Encoding ascii，
+        #       会把配置里非 ASCII 内容打成 '?'，且 5.1/7 产出不同字节）
+        $cfgEnc = Get-TextFileEncoding -Path $script:CfgPath
+        $cfgTxt = [IO.File]::ReadAllText($script:CfgPath, $cfgEnc)
         if ($cfgTxt -match '(?m)^\s*Match\s+Group\s+administrators') {
             Write-Warn "检测到 sshd_config 仍含 Match Group administrators 块（本机会崩溃），已自动注释"
             Copy-Item $script:CfgPath "$($script:CfgPath).bak-v4" -Force -ErrorAction SilentlyContinue
-            $fixed = ($cfgTxt -split "`r?`n" | ForEach-Object {
+            $fixedTxt = ($cfgTxt -split "`r?`n" | ForEach-Object {
                 if ($_ -match '^\s*Match\s+Group\s+administrators' -or $_ -match '^\s*AuthorizedKeysFile\s+__PROGRAMDATA__') { "# [v4 disabled] $_" } else { $_ }
             }) -join "`r`n"
-            Set-Content -LiteralPath $script:CfgPath -Value $fixed -Encoding ascii
+            [IO.File]::WriteAllText($script:CfgPath, $fixedTxt, $cfgEnc)
         }
     }
 
-    # v7.2: 保障 sshd（SYSTEM 身份）可读数据目录/配置/主机密钥 —— 见文件头 v7.2【2】
-    # v7.3: $null = 吞掉返回值（否则控制台会多打印一行数字）
-    $null = Ensure-SshDataAcls -DataDir (Join-Path $env:ProgramData 'ssh') -CfgPath $script:CfgPath
     End-Step
 
     # ========================================================
@@ -1808,99 +1706,55 @@ if ($ClientOnly) {
 
     if (-not $NoFirewall) {
         $myRuleName = "OpenSSH Server (sshd) - TCP $Port"
-        # v7.6: 读 ActiveStore（含 GPO），并要求覆盖【全部】活动网络档
-        $activeProfiles = @(Get-EffectiveFirewallProfile)
-        $profileText = if ($activeProfiles.Count) { $activeProfiles -join ', ' } else { '无活动网络' }
-        $sshdExe = Get-SshdExePath
-        $pfMap = Get-FirewallPortFilterMap
-
-        $activeBits = 0
-        foreach ($a in $activeProfiles) { $activeBits = $activeBits -bor (Get-FirewallProfileBit $a) }
-        $blockAll = $false
-        $localRulesDisabled = $false
-        foreach ($p in @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction SilentlyContinue)) {
-            $bit = Get-FirewallProfileBit $p.Name
-            if ($activeBits -ne 0 -and -not ($activeBits -band $bit)) { continue }
-            if ($p.Enabled -ne 'True') { continue }
-            if ($p.AllowInboundRules -eq 'False') {
-                Write-Err "防火墙 $($p.Name) 档为「阻止所有传入连接」(AllowInboundRules=False)，放行规则不会生效"
-                $blockAll = $true
-            }
-            if ($p.AllowLocalFirewallRules -eq 'False') {
-                $localRulesDisabled = $true
-            }
-        }
-
-        # 候选规则：Inbound/Allow/Enabled（ActiveStore）
-        $candidates = @()
-        $candidates += @(Get-NetFirewallRule -PolicyStore ActiveStore -DisplayName $myRuleName -ErrorAction SilentlyContinue)
-        $candidates += @(Get-NetFirewallRule -PolicyStore ActiveStore -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue)
-        $candidates = @($candidates | Where-Object { $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' -and $_.Enabled -eq 'True' })
-
-        $covered = $false
-        foreach ($r in $candidates) {
-            if (-not (Test-FirewallRuleCoversProfiles -Rule $r -ActiveProfiles $activeProfiles)) { continue }
-            $pf = Get-RulePortFilter -Rule $r -PortFilterMap $pfMap
-            if (-not ($pf -and @('TCP', 'Any') -contains $pf.Protocol -and (Test-FirewallPortInFilter -LocalPort $pf.LocalPort -Port $Port))) { continue }
-            if (-not (Test-FirewallRuleUnrestricted -Rule $r -SshdExe $sshdExe)) { continue }
-            $covered = $true; break
-        }
+        # v5: 原写法对【每条】入站规则都调一次 Get-NetFirewallPortFilter（N+1 查询），实测 21 秒。
+        # v6: 改为按规则名定向查询，不再枚举全部入站规则；并修复顺序依赖 ——
+        # 原逻辑只看第一条命中的规则，内置规则与自定义规则并存时结果取决于枚举顺序。
+        # v8.2: 覆盖判定必须同时看配置档(Profile)。Windows 内置规则 OpenSSH-Server-In-TCP
+        #   只对 Private 生效（本机实测 Profile=Private，活动网络却是 Public），旧逻辑把它
+        #   当成“已放行 22”直接跳过 —— 结果规则存在、22 却连不通，与“自动开放22端口”冲突。
+        #   现在只认 Any / Domain, Private, Public 这类全档生效的规则（Get-NetFirewallRule
+        #   的 Profile 是标志枚举，字符串化后即为这些取值）。
+        $allProfileNames = @('Any', 'Domain, Private, Public')
+        $fastHit  = @()
+        $fastHit += @(Get-NetFirewallRule -DisplayName $myRuleName -ErrorAction SilentlyContinue |
+                      Where-Object { $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' -and $_.Enabled -eq 'True' })
+        $fastHit += @(Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue |
+                      Where-Object { $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' -and $_.Enabled -eq 'True' })
+        # 内置规则 OpenSSH-Server-In-TCP 固定指向 22，换端口时不能算数；
+        # 自定义规则名里带端口（$myRuleName 精确匹配），命中即代表当前端口被覆盖。
+        $fastHit = @($fastHit | Where-Object { $_.Name -ne 'OpenSSH-Server-In-TCP' -or $Port -eq 22 })
+        $covered = @($fastHit | Where-Object { "$($_.Profile)" -in $allProfileNames }).Count -gt 0
 
         if ($covered) {
-            Write-Ok "防火墙已放行 TCP $Port（现有规则覆盖全部活动网络：$profileText）"
+            Write-Ok "防火墙已放行 TCP $Port（规则已存在，全配置档生效）"
         } else {
-            # 慢速路径：ActiveStore 全量枚举，先筛 Profile/端口，再验作用域
-            $existing = @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Action Allow -Enabled True -ErrorAction SilentlyContinue |
-                          ForEach-Object {
-                              $r = $_
-                              if (-not (Test-FirewallRuleCoversProfiles -Rule $r -ActiveProfiles $activeProfiles)) { return }
-                              $pf = Get-RulePortFilter -Rule $r -PortFilterMap $pfMap
-                              if (-not ($pf -and @('TCP', 'Any') -contains $pf.Protocol -and (Test-FirewallPortInFilter -LocalPort $pf.LocalPort -Port $Port))) { return }
-                              if (-not (Test-FirewallRuleUnrestricted -Rule $r -SshdExe $sshdExe)) { return }
-                              $r
-                          })
+            # 慢速路径：兼容「别人用自定义规则放行过该端口」的情况（同样要求全配置档生效）
+            $existing = @(Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True -ErrorAction SilentlyContinue |
+                          Where-Object { "$($_.Profile)" -in $allProfileNames } |
+                          Get-NetFirewallPortFilter -ErrorAction SilentlyContinue |
+                          Where-Object { $_.Protocol -eq 'TCP' -and @($_.LocalPort) -contains [string]$Port })
             if ($existing.Count -gt 0) {
-                Write-Ok "防火墙已放行 TCP $Port（现有规则覆盖全部活动网络：$profileText）"
-            } elseif ($localRulesDisabled) {
-                Write-Err "活动网络档由组策略禁止本地防火墙规则 (AllowLocalFirewallRules=False)，无法自动放行 TCP $Port"
+                Write-Ok "防火墙已放行 TCP $Port（规则已存在，全配置档生效）"
             } else {
+                # 只覆盖部分配置档（典型就是内置的 Private 规则）：先点名，再补 Any 规则
+                $partial = @($fastHit | Where-Object { "$($_.Profile)" -notin $allProfileNames })
+                if ($partial.Count -gt 0) {
+                    $seen = @($partial | ForEach-Object { "$($_.Profile)" } | Select-Object -Unique) -join ' / '
+                    Write-Warn "现有规则只对 [$seen] 配置档生效（公用/域网络下 $Port 连不通），正在补一条全档规则"
+                }
                 try {
-                    $newRule = New-NetFirewallRule -DisplayName $myRuleName `
+                    New-NetFirewallRule -DisplayName $myRuleName `
                         -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port `
-                        -Profile Any -Enabled True -PassThru -ErrorAction Stop
-                    Write-Host "    已创建规则: $($newRule.DisplayName)" -ForegroundColor DarkGray
-                    # 回读 ActiveStore（策略合并后的真实生效状态）
-                    $eff = @(Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction SilentlyContinue |
-                             Where-Object { $_.Name -eq $newRule.Name } | Select-Object -First 1)
-                    if ($eff) {
-                        $npf = Get-RulePortFilter -Rule $eff -PortFilterMap (Get-FirewallPortFilterMap)
-                        $okProfile = Test-FirewallRuleCoversProfiles -Rule $eff -ActiveProfiles $activeProfiles
-                        $okPort = ($npf -and @('TCP', 'Any') -contains $npf.Protocol -and (Test-FirewallPortInFilter -LocalPort $npf.LocalPort -Port $Port))
-                        if ($okProfile -and $okPort -and $eff.Enabled -eq 'True') {
-                            Write-Ok "规则回读校验通过（Profile=$($eff.Profile)，活动网络：$profileText）"
-                        } else {
-                            Write-Warn "规则已创建但覆盖不完整：Profile=$($eff.Profile)，LocalPort=$(@($npf.LocalPort) -join ',')；活动网络：$profileText"
-                        }
+                        -Profile Any -Enabled True -ErrorAction Stop | Out-Null
+                    # v8.2: 回读验收（对齐 v8.1 的“绝不谎报”原则）：确认规则真的对全部配置档生效
+                    $rb = @(Get-NetFirewallRule -DisplayName $myRuleName -ErrorAction SilentlyContinue)
+                    if (@($rb | Where-Object { "$($_.Profile)" -in $allProfileNames }).Count -gt 0) {
+                        Write-Ok "防火墙已放行 TCP $Port（新建规则，全配置档 Any）"
                     } else {
-                        Write-Err "规则未在 ActiveStore 中生效（可能被组策略屏蔽）：$myRuleName"
+                        Write-Err "防火墙规则已建，但回读到的配置档不是 Any（当前: $(($rb | ForEach-Object { "$($_.Profile)" }) -join ',')），22 在公用/域网络可能仍不通"
                     }
-                } catch { Write-Err "创建防火墙规则失败: $($_.Exception.Message)" }
+                } catch { Write-Warn "创建防火墙规则失败: $($_.Exception.Message)" }
             }
-        }
-
-        # Block 优先于 Allow（有批量过滤器时总是检查；否则仅在未覆盖时检查）
-        $blockHits = if ($pfMap -or -not $covered) { @(Get-BlockingFirewallRule -Port $Port -ActiveProfiles $activeProfiles -PortFilterMap $pfMap) } else { @() }
-        foreach ($b in $blockHits) {
-            Write-Err "存在阻止 TCP $Port 的入站规则（Block 优先于 Allow）: $($b.DisplayName) [Profile=$($b.Profile)]"
-        }
-
-        if ($blockAll -or $blockHits.Count -gt 0) {
-            Write-Err "防火墙配置未能保证 TCP $Port 可达，请检查上述策略/规则"
-        }
-        if ($activeProfiles.Count -eq 0) {
-            Write-Warn "未检测到活动网络（NLA/网卡异常）；已按 Profile=Any 配置，规则对所有网络生效"
-        } elseif ($activeProfiles -contains 'Public') {
-            Write-Host "    提示: 活动网络含「公用」，本步用 Profile=Any 放行；若需收紧，请把网络改为专用后缩小规则 Profile" -ForegroundColor DarkGray
         }
     } else { Write-Warn "已跳过防火墙配置" }
     Write-Host "    提示: 云服务器还需在云控制台安全组放行 $Port/tcp" -ForegroundColor DarkGray
@@ -1911,53 +1765,9 @@ if ($ClientOnly) {
     # ========================================================
     Show-Step -Title "配置 SSH 登录账号" -Expect "几秒" -Hint "v2 修复: 微软账号 PasswordRequired=False 不再被误判为不可用"
 
-    function Get-PlainText {
-        param([Security.SecureString]$Secure)
-        $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secure)
-        try { return [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
-        finally { [System.Runtime.InteropServices.Marshal]::FreeBSTR($bstr) }   # v2: 修复内存泄漏
-    }
-    function Get-RandomPassword {
-        $chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%'
-        -join (1..16 | ForEach-Object { $chars[(Get-Random -Maximum $chars.Length)] })
-    }
-    function Get-Password {
-        param([string]$Provided)
-        if ($Provided) { return $Provided }
-        if ($script:Interactive) {
-            Write-Host "请输入密码（不显示）:" -NoNewline
-            $s1 = Read-Host -AsSecureString
-            Write-Host "再次输入:" -NoNewline
-            $s2 = Read-Host -AsSecureString
-            $p1 = Get-PlainText $s1; $p2 = Get-PlainText $s2
-            if (-not $p1 -or $p1 -ne $p2) { throw "密码为空或两次不一致" }
-            return $p1
-        }
-        $rp = Get-RandomPassword
-        $script:RandomPassword = $rp
-        return $rp
-    }
-
-    # v2: 用 net user 判断账号是否真的可用于密码登录
-    function Get-UsableAccounts {
-        $result = @()
-        try {
-            $lines = & net.exe user 2>&1
-            foreach ($ln in $lines) {
-                $t = ($ln -replace "`r", '').Trim()
-                if ($t -match '^(\S+)\s+(Active|Passive|没有任何密码)\s*(\S*)\s*(\S*)\s*(\S*)\s*(.*)$') {
-                    $name = $Matches[1]
-                    if ($name -match '^(命令成功|User|用户)$') { continue }
-                    $result += [pscustomobject]@{ Name = $name; Line = $t }
-                }
-            }
-        } catch { }
-        return $result
-    }
-
-    $accounts = Get-UsableAccounts
+    $accounts = @(Get-UsableAccounts)
     if ($accounts.Count -gt 0) {
-        Write-Host "    系统账号（net user 解析）:" -ForegroundColor DarkGray
+        Write-Host "    可用本地账号:" -ForegroundColor DarkGray
         $accounts | ForEach-Object { Write-Host ("      " + $_.Line) -ForegroundColor DarkGray }
     }
 
@@ -2043,8 +1853,10 @@ if ($ClientOnly) {
                     Write-Ok "用户 $uname 已创建"
                 }
                 if ($AdminUser) {
-                    Add-LocalGroupMember -Group 'Administrators' -Member $uname -ErrorAction SilentlyContinue
-                    Write-Ok "已加入 Administrators 组"
+                    try {
+                        Add-LocalGroupMember -Group (Get-AdminGroupName) -Member $uname -ErrorAction Stop
+                        Write-Ok "已加入 $(Get-AdminGroupName) 组"
+                    } catch { Write-Warn "加入管理员组失败: $($_.Exception.Message)" }
                 }
                 # v6: 先预建 profile（否则 Windows 会注册临时 profile，公钥路径漂移，见 v6【7】）
                 if (Initialize-UserProfile -UserName $uname -PlainPassword $pw) {
@@ -2085,11 +1897,14 @@ if ($ClientOnly) {
                     $pw = Get-Password ""
                     New-LocalUser -Name $uname -Password (ConvertTo-SecureString $pw -AsPlainText -Force) -FullName $uname `
                         -AccountNeverExpires -PasswordNeverExpires -ErrorAction Stop | Out-Null
-                    Add-LocalGroupMember -Group 'Administrators' -Member $uname -ErrorAction SilentlyContinue
+                    try {
+                        Add-LocalGroupMember -Group (Get-AdminGroupName) -Member $uname -ErrorAction Stop
+                        Write-Ok "已加入 $(Get-AdminGroupName) 组"
+                    } catch { Write-Warn "加入管理员组失败: $($_.Exception.Message)" }
                     if (-not (Initialize-UserProfile -UserName $uname -PlainPassword $pw)) {
                         Write-Warn "预建账号配置文件失败，公钥将走双路径兜底"
                     }
-                    $script:UserReady = $uname; Write-Ok "用户 $uname 已创建并加入管理员组"
+                    $script:UserReady = $uname; Write-Ok "用户 $uname 已创建"
                 } catch { Write-Err "失败: $($_.Exception.Message)" }
             }
         } else {
@@ -2102,11 +1917,12 @@ if ($ClientOnly) {
     # v6: 刚配置了带密码的账号，必须确认 sshd_config 没有禁用密码认证，否则账号形同虚设
     if (-not $SkipAccount -and ($script:UserReady -or $script:AdminReady) -and (Test-Path $script:CfgPath)) {
         try {
-            $cfgTxt = Get-Content -LiteralPath $script:CfgPath -Raw
+            $cfgEnc = Get-TextFileEncoding -Path $script:CfgPath
+            $cfgTxt = [IO.File]::ReadAllText($script:CfgPath, $cfgEnc)
             if ($cfgTxt -match '(?m)^\s*PasswordAuthentication\s+no\s*$') {
                 Copy-Item -LiteralPath $script:CfgPath -Destination "$($script:CfgPath).bak-pwauth" -Force -ErrorAction SilentlyContinue
                 $cfgTxt = [regex]::Replace($cfgTxt, '(?m)^\s*PasswordAuthentication\s+no\s*$', 'PasswordAuthentication yes')
-                Set-Content -LiteralPath $script:CfgPath -Value $cfgTxt -Encoding ascii
+                [IO.File]::WriteAllText($script:CfgPath, $cfgTxt, $cfgEnc)
                 Write-Warn "sshd_config 原为 PasswordAuthentication no，已改回 yes 以支持密码登录（备份 .bak-pwauth）"
             }
         } catch { Write-Warn "检查 PasswordAuthentication 失败: $($_.Exception.Message)" }
@@ -2128,8 +1944,11 @@ if ($ClientOnly) {
         } catch { Write-Warn "设置默认 shell 失败: $($_.Exception.Message)" }
     } else { Write-Host "    保持系统默认 shell（Keep）" }
 
-    # v7.2: 端口占用预检 —— sshd 绑定失败同样表现为服务起不来，先把占用者点出来
-    $occ = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+    # v7.2: 端口占用预检 —— sshd 绑定失败同样表现为服务起不来，先把占用者点出来。
+    # v8.1: 改回无条件查。v8 只在「sshd 没在跑」时才查，恰好漏掉换端口场景
+    #       （旧 sshd 还在跑、新端口却被别人占着），而那正是这条预检要抓的。
+    #       不再用 -State Listen 过滤（部分环境下该字段为空，会假阴性）。
+    $occ = @(Get-NetTCPConnection -LocalPort $Port -ErrorAction SilentlyContinue)
     foreach ($c in $occ) {
         $pname = (Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue).ProcessName
         if ($pname -and $pname -ne 'sshd') {
@@ -2143,19 +1962,22 @@ if ($ClientOnly) {
     $svc = Get-Service -Name sshd -ErrorAction SilentlyContinue
     if (-not $svc) {
         Write-Warn "未找到 sshd 服务。尝试注册："
-        # v7.1: 路径无空格用免引号 argv（跨宿主一致）；有空格改用 cmd 静态串（无用户输入）
-        if ($sshdExe -match '\s') {
-            & cmd.exe /c ('sc.exe create sshd binPath= "' + $sshdExe + '" start= auto DisplayName= "OpenSSH SSH Server"') 2>&1 | Out-Null
-        } else {
-            & sc.exe create sshd binPath= $sshdExe start= auto DisplayName= 'OpenSSH SSH Server' obj= LocalSystem 2>&1 | Out-Null
-        }
+        $null = Register-SshdService -SshdExe $sshdExe
         $svc = Get-Service -Name sshd -ErrorAction SilentlyContinue
     }
     if ($svc) {
         Set-Service -Name sshd -StartupType Automatic -ErrorAction SilentlyContinue
         try {
-            Restart-Service -Name sshd -Force -ErrorAction Stop
-            Write-Ok "sshd 已启动（开机自启）"
+            # v8.1: 判据换成「服务进程是否已加载当前磁盘配置/主机密钥」，而不是「我这一趟写没写字节」。
+            #   旧写法一旦漏置位就会改了配置却不重启（修复空转）；
+            #   而 ACL 修不动时又会每次重跑都重启。按 mtime vs 进程启动时间对账可以自愈。
+            if (-not (Test-SshdRestartNeeded -CfgPath $script:CfgPath -DataDir (Join-Path $env:ProgramData 'ssh') -MarkerPath $script:AppliedMarker)) {
+                Write-Ok "sshd 已在运行且已加载当前配置，保持不变"
+            } else {
+                Restart-Service -Name sshd -Force -ErrorAction Stop
+                Set-SshdStateMarker -CfgPath $script:CfgPath -DataDir (Join-Path $env:ProgramData 'ssh') -MarkerPath $script:AppliedMarker
+                Write-Ok "sshd 已启动（开机自启）"
+            }
         } catch {
             Write-Err "sshd 启动失败: $($_.Exception.Message)"
             # v7.2: 自动收集失败原因（SCM / OpenSSH 日志 / 应用崩溃 / sshd.log）—— 见文件头 v7.2【1】
@@ -2197,7 +2019,8 @@ if ($ClientOnly) {
                         Write-Host "    [探针1 管理员 — 真实启动报错]" -ForegroundColor DarkYellow
                         $lines | Select-Object -Last 10 | ForEach-Object { Write-Host "      $_" -ForegroundColor DarkYellow; Log "sshd-dbg: $_" }
                     } else {
-                        Write-Host ("    [探针1 管理员] 无输出退出（ExitCode=" + $dbg.ExitCode + "）—— 典型为进程被拦截或依赖缺失") -ForegroundColor DarkYellow
+                        $dbgCode = if ($dbg) { $dbg.ExitCode } else { 'n/a' }
+                    Write-Host ("    [探针1 管理员] 无输出退出（ExitCode=$dbgCode）—— 典型为进程被拦截或依赖缺失") -ForegroundColor DarkYellow
                     }
                 }
                 # v7.3 探针 2: SYSTEM 上下文复测（服务的真实运行身份）——
@@ -2258,20 +2081,20 @@ if (-not (Test-Path $script:SshDir)) {
     New-Item -ItemType Directory -Force -Path $script:SshDir | Out-Null
     Write-Ok "已创建 $script:SshDir"
 }
-try {
-    # v4 修复：.ssh 目录必须同时给 SYSTEM 与 Administrators。
-    # 只给用户本人时，sshd 的鉴权子进程连目录都无法穿越，读不到 authorized_keys。
-    & icacls.exe $script:SshDir /inheritance:r 2>&1 | Out-Null
-    & icacls.exe $script:SshDir /grant:r "${env:USERNAME}:(OI)(CI)F" 2>&1 | Out-Null
-    & icacls.exe $script:SshDir /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' 2>&1 | Out-Null
-} catch { }
+# v8.1: 与 Add-PublicKeyToUser 走同一套实现（原来这里是第二份手写 icacls，
+#       修一处不会作用到另一处）；失败会明确报错，不再静默。
+if (-not (Set-SshUserFileAcl -AccountName $env:USERNAME -SshDir $script:SshDir)) {
+    Write-Warn "当前用户 .ssh 目录的 ACL 未能达标，密钥登录可能报 Permission denied"
+}
 
 if (-not $NoKeygen) {
     foreach ($k in @(@{t='ed25519'; b=0;    f='id_ed25519'}, @{t='rsa'; b=4096; f='id_rsa'})) {
         $kp = Join-Path $script:SshDir $k.f
         if (Test-Path -LiteralPath $kp) {
             $c = Get-PrivateKeyCipher $kp
-            if ($c -and $c -ne 'none') {
+            if ($c -eq 'unreadable') {
+                Write-Warn "现有私钥 $($k.f) 读不到（ACL 问题）—— 下面会重建 ACL；仍读不到请以管理员运行"
+            } elseif ($c -and $c -ne 'none') {
                 # v7: 历史遗留 —— 旧版脚本在 pwsh7 下把 "" 当口令，密钥被加密，ssh/ssh-add 会要口令。
                 # 不自动重建：该公钥可能已授权到其它服务器，重建等于更换身份。
                 Write-Warn "现有私钥 $($k.f) 带口令（cipher=$c，疑旧版脚本 pwsh7 下生成），密钥自检将失败。"
@@ -2290,14 +2113,24 @@ if (-not $NoKeygen) {
         } catch { Write-Warn "生成 $($k.f) 失败: $($_.Exception.Message)" }
     }
     # 修正私钥 ACL，否则 ssh 报 UNPROTECTED PRIVATE KEY FILE
+    # v8.1: 改用精确重建 + 回读 —— 原来 icacls 授权失败会留下“空 DACL”
+    #       （连属主都读不了私钥），却照样打印“已收紧”。
+    $keyAclOk = $true
+    $meSid = $null
+    try { $meSid = ([Security.Principal.WindowsIdentity]::GetCurrent()).User.Value } catch { }
     foreach ($k in @('id_ed25519','id_rsa')) {
         $kp = Join-Path $script:SshDir $k
-        if (Test-Path $kp) {
-            & icacls.exe $kp /inheritance:r 2>&1 | Out-Null
-            & icacls.exe $kp /grant:r "${env:USERNAME}:(R)" 2>&1 | Out-Null
+        if (-not (Test-Path -LiteralPath $kp)) { continue }
+        if (-not $meSid) { $keyAclOk = $false; Write-Err "无法取得当前用户 SID，私钥 $k 的 ACL 未收紧"; continue }
+        $null = Set-AclExact -Path $kp -SidList @($meSid) -Rights 'Read'
+        $gotSids = @()
+        try { $gotSids = @((Get-Acl -LiteralPath $kp).Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }) } catch { }
+        if ($gotSids -notcontains $meSid) {
+            $keyAclOk = $false
+            Write-Err "私钥 $k 的 ACL 未能收紧（当前用户读不到该文件），ssh 将报 bad permissions"
         }
     }
-    Write-Ok "私钥 ACL 已收紧（仅当前用户可读）"
+    if ($keyAclOk) { Write-Ok "私钥 ACL 已收紧（仅当前用户可读）" }
 }
 
 # v6: 密钥对刚在第 8 步生成 —— 第 4/6 步执行时公钥可能还不存在（全新机器首次运行），
@@ -2329,7 +2162,9 @@ if ($agent) {
             $privKey = Join-Path $script:SshDir 'id_ed25519'
             if (Test-Path $privKey) {
                 $privCipher = Get-PrivateKeyCipher $privKey
-                if ($privCipher -and $privCipher -ne 'none') {
+                if ($privCipher -eq 'unreadable') {
+                    Write-Warn "跳过 ssh-add：私钥读不到（ACL 问题），先修 ACL 再重跑"
+                } elseif ($privCipher -and $privCipher -ne 'none') {
                     # v7.1: 带口令私钥会让 ssh-add 交互索要口令，无人值守下会悬挂
                     Write-Warn "跳过 ssh-add：私钥带口令（$privCipher），无人值守运行会卡在口令提示"
                 } else {
@@ -2355,13 +2190,16 @@ End-Step
 Show-Step -Title "验证与输出" -Expect "几秒" -Hint "端口监听 + 回环连接 + 汇总连接信息"
 
 if (-not $ClientOnly) {
-    Start-Sleep -Seconds 2
-    $listening = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
-    if ($listening.Count -gt 0) { Write-Ok "端口 $Port 正在监听 ($($listening.Count) 个监听)" }
-    else { Write-Warn "未检测到端口 $Port 监听" }
-
-    $tcpOk = Test-NetConnection -ComputerName 127.0.0.1 -Port $Port -InformationLevel Quiet -WarningAction SilentlyContinue
-    if ($tcpOk) { Write-Ok "TCP 回环连接成功 (127.0.0.1:$Port)" } else { Write-Err "TCP 回环连接失败" }
+    # v8: 用直接 TCP 连接判定（毫秒级、不依赖 NetTCPIP 模块），并轮询等待监听，
+    #     取代原来「盲等 2 秒 + Test-NetConnection」的写法（后者单次 1.2-2.0 秒）。
+    #     注意 Get-NetTCPConnection -State Listen 在部分环境下状态字段为空，用它判定会假阴性。
+    $tcpOk = $false
+    for ($i = 0; $i -lt 20; $i++) {
+        if (Test-TcpPort -Port $Port -TimeoutMs 500) { $tcpOk = $true; break }
+        Start-Sleep -Milliseconds 500
+    }
+    if ($tcpOk) { Write-Ok "端口 $Port 已监听且可建立 TCP 连接 (127.0.0.1)" }
+    else { Write-Err "端口 $Port 无响应（sshd 未监听）"; $script:VerifyFailed = $true }
 
     # v5 新增：真实密钥登录自检 —— 这是整套脚本里最有价值的一步。
     # TCP 能通不代表能登录：本机曾出现 TCP 测试全绿、公钥鉴权却全挂的情况，
@@ -2389,6 +2227,7 @@ if (-not $ClientOnly) {
             Write-Host "      2) sshd_config 是否残留 Match Group administrators 块（本机会崩溃）。" -ForegroundColor DarkYellow
             Write-Host "      3) 账号是否启用: Get-LocalUser -Name '$loginUser'" -ForegroundColor DarkYellow
             Write-Host "      原始输出: $($lt.Trim())" -ForegroundColor DarkGray
+            $script:VerifyFailed = $true
             Log "selftest failed: $($lt.Trim())"
         }
     } else {
@@ -2397,8 +2236,12 @@ if (-not $ClientOnly) {
 
     # v2: 抓取本机指纹，方便客户端 known_hosts 核对
     try {
-        $fp = & ssh-keygen.exe -lf (Join-Path $env:ProgramData 'ssh\ssh_host_ed25519_key') 2>&1 | Out-String
-        if ($fp.Trim()) { Write-Host "    本机主机密钥指纹: $($fp.Trim())" -ForegroundColor DarkGray }
+        $fps = @(Get-HostKeyFingerprints)
+        if ($fps.Count) {
+            foreach ($f in $fps) { Write-Host "    主机密钥: $f" -ForegroundColor DarkGray }
+        } else {
+            Write-Host "    主机密钥指纹不可读（需要管理员权限，ACL 仅 SYSTEM + Administrators）" -ForegroundColor DarkGray
+        }
     } catch { }
 }
 
@@ -2421,7 +2264,10 @@ if (-not $ClientOnly) {
         Write-Host "连接命令  : ssh $script:UserReady@<本机IP> -p $Port"
         if ($AddSshUser) {
             $pwShown = if ($script:RandomPassword) { $script:RandomPassword } else { $SshUserPassword }
-            if ($pwShown) { Write-Host "账号口令  : $pwShown   （建议首次登录后修改）" -ForegroundColor Yellow }
+            if ($pwShown) {
+                Write-Host "账号口令  : $pwShown   （建议首次登录后修改）" -ForegroundColor Yellow
+                $script:PasswordShown = $true
+            }
         }
     } elseif ($script:AdminReady) {
         Write-Host "可登录账号: Administrator" -ForegroundColor Green
@@ -2434,7 +2280,7 @@ if (-not $ClientOnly) {
     }
 }
 Write-Host "密钥目录  : $script:SshDir"
-if ($script:RandomPassword) {
+if ($script:RandomPassword -and -not $script:PasswordShown) {
     Write-Host "随机密码  : $script:RandomPassword  （请立即保存）" -ForegroundColor Yellow
 }
 Write-Host "日志文件  : $script:LogPath" -ForegroundColor DarkGray
@@ -2442,5 +2288,11 @@ Write-Host "=========================================" -ForegroundColor Cyan
 End-Step
 
 Write-Host ""
+if ($script:VerifyFailed) {
+    Write-Err "完成，但自检未通过 —— 连接前请按上面的提示排查（退出码 1）。"
+    exit 1
+}
 Write-Host "[+] 完成。首次连接若提示确认指纹，输入 yes。" -ForegroundColor Green
 exit 0
+
+#endregion ===== 主流程 =====
