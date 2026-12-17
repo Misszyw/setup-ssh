@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-    Windows OpenSSH 一键安装与配置（服务端 + 客户端）。v8.3
+    Windows OpenSSH 一键安装与配置（服务端 + 客户端）。v8.4
 
 .DESCRIPTION
     正常流程 8 步：
@@ -1133,6 +1133,78 @@ function Test-TcpPort {
 # 注册 sshd 服务。原实现同一段 sc create 在 3 处重复（离线负载 / GitHub 路径 / 第 6 步），
 # 这里合并。路径含空格时走 cmd 静态串 —— pwsh7 会把内嵌引号转义成字面 \" 传给 sc.exe，
 # 只有 cmd 分支能稳定保住引号（串内无用户输入，无注入面）。
+# ============================================================
+# v8.4: 回补 v7.7 的判定/解读能力（本地 v8.3 丢失；2026-12-17 Win11 部署日志暴露）
+#   Format-Win32Code / Get-ErrorHint  —— 错误码 -> 十六进制 + 原因/下一步
+#   Test-FirewallPortInFilter         —— 端口过滤器匹配（'{22}' / '20-25' / 'Any'）
+#   Test-FirewallRuleUnrestricted     —— 放行规则是否被 Program/远端地址/服务/接口/认证 限定
+#   Get-BlockingFirewallRule          —— ActiveStore（含 GPO 下发）里覆盖同端口的 Block 规则
+# ============================================================
+function Format-Win32Code {
+    param([int]$Code)
+    return ('0x{0:X8}' -f ([uint32]([int64]$Code -band 4294967295L)))
+}
+
+function Get-ErrorHint {
+    param([string]$Text)
+    if (-not $Text) { return '' }
+    $map = @(
+        @{ P = '0x80240438|0x80072EE7|\b11001\b|NAME_NOT_RESOLVED|未能解析此远程名称'; H = 'DNS 解析失败/无外网（Windows Update、DISM 与 GitHub 都会失败）' },
+        @{ P = '0x8024402C|0x80244018|0x80072EE2|forbidden|HTTP 403'; H = '代理或防火墙拦截了 Windows Update（HTTP 403 / 超时）' },
+        @{ P = '0x800F0954'; H = 'WSUS/GPO 指定了更新源，禁止回退到 Windows Update' },
+        @{ P = '0x800F081F|0x800F0906'; H = '没有可用的组件源（离线或源版本不匹配）' },
+        @{ P = '0x8A15000F|1978335217'; H = 'winget 源索引不可用（离线/源未初始化）' }
+    )
+    foreach ($m in $map) { if ($Text -match $m.P) { return $m.H } }
+    return ''
+}
+
+function Test-FirewallPortInFilter {
+    param($LocalPort, [int]$Port)
+    foreach ($rawPort in @($LocalPort)) {
+        $s = ([string]$rawPort).Trim().Trim('{', '}', '"')
+        foreach ($tok in ($s -split ',')) {
+            $tk = $tok.Trim()
+            if ($tk -eq 'Any') { return $true }
+            if ($tk -match '^(\d+)$' -and [int]$Matches[1] -eq $Port) { return $true }
+            if ($tk -match '^(\d+)\s*-\s*(\d+)$' -and $Port -ge [int]$Matches[1] -and $Port -le [int]$Matches[2]) { return $true }
+        }
+    }
+    return $false
+}
+
+function Test-FirewallRuleUnrestricted {
+    param($Rule, [string]$SshdExe)
+    $app = $Rule | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue
+    if ($app -and $app.Program -and $app.Program -ne 'Any') {
+        $p = [Environment]::ExpandEnvironmentVariables([string]$app.Program)
+        if (-not $SshdExe -or ($p.Trim() -ne $SshdExe.Trim())) { return $false }
+    }
+    $svc = $Rule | Get-NetFirewallServiceFilter -ErrorAction SilentlyContinue
+    if ($svc -and $svc.Service -and $svc.Service -ne 'Any' -and $svc.Service -ne 'sshd') { return $false }
+    $it = $Rule | Get-NetFirewallInterfaceTypeFilter -ErrorAction SilentlyContinue
+    if ($it -and $it.InterfaceType -and $it.InterfaceType -ne 'Any') { return $false }
+    $af = $Rule | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue
+    if ($af) {
+        if ($af.LocalAddress  -and -not (@($af.LocalAddress)  -contains 'Any')) { return $false }
+        if ($af.RemoteAddress -and -not (@($af.RemoteAddress) -contains 'Any')) { return $false }
+    }
+    $sf = $Rule | Get-NetFirewallSecurityFilter -ErrorAction SilentlyContinue
+    if ($sf -and $sf.Authentication -and $sf.Authentication -notin @('NotRequired', 'Any')) { return $false }
+    return $true
+}
+
+function Get-BlockingFirewallRule {
+    param([int]$Port)
+    # 只看本机持久存储会漏掉 GPO 下发的 Block，必须查 ActiveStore
+    return @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Action Block -Enabled True -ErrorAction SilentlyContinue |
+             ForEach-Object {
+                 $r = $_
+                 $pf = $r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
+                 if ($pf -and @('TCP', 'Any') -contains $pf.Protocol -and (Test-FirewallPortInFilter -LocalPort $pf.LocalPort -Port $Port)) { $r }
+             })
+}
+
 function Register-SshdService {
     param([Parameter(Mandatory)][string]$SshdExe)
     if (Get-Service -Name sshd -ErrorAction SilentlyContinue) { return $true }
@@ -1236,7 +1308,7 @@ foreach ($__k in @($PSBoundParameters.Keys)) {
 $script:ForwardArgs = ($__fwd -join ' ')
 Log "forward args for reboot-resume: [$($__fwdLog -join ' ')]"
 
-Log "===== setup-ssh v8.3 start (admin=$isAdmin clientOnly=$ClientOnly resume=$script:IsResumeRun addSshUser=$AddSshUser preferOffline=$PreferOffline) ====="
+Log "===== setup-ssh v8.4 start (admin=$isAdmin clientOnly=$ClientOnly resume=$script:IsResumeRun addSshUser=$AddSshUser preferOffline=$PreferOffline) ====="
 
 # ============================================================
 # 步骤 1/8: 环境预检
@@ -1408,7 +1480,10 @@ if ($ClientOnly) {
                 if ($installed) { $installMode = "Add-WindowsCapability"; Write-Ok "安装成功（Add-WindowsCapability）" }
             } catch {
                 Stop-Progress2 -Activity "安装 OpenSSH Server"
-                Write-Warn "Add-WindowsCapability 失败: $($_.Exception.Message)"
+                # v8.4: 错误码解读（回补 v7.7 的 Get-ErrorHint）
+                $capMsg = "Add-WindowsCapability 失败: $($_.Exception.Message)"
+                $capHint = Get-ErrorHint -Text $capMsg
+                if ($capHint) { Write-Warn ($capMsg + " -> " + $capHint) } else { Write-Warn $capMsg }
                 Log "Add-WindowsCapability failed: $($_.Exception.Message)"
             }
         }
@@ -1429,7 +1504,13 @@ if ($ClientOnly) {
                         Write-Warn "DISM 报告成功，但文件需重启后才落地（暂存完成）"
                         $script:NeedsRebootForStaged = $true
                     }
-                } else { Write-Warn "DISM 返回 $code" }
+                } else {
+                    # v8.4: 十进制码没人看得懂 -> 附十六进制与解读（回补 Format-Win32Code / Get-ErrorHint）
+                    $dismHex  = Format-Win32Code -Code $code
+                    $dismHint = Get-ErrorHint -Text ((($d | Out-String) + " " + $dismHex))
+                    if (-not $dismHint) { $dismHint = "错误码未收录 -> 看 C:\Windows\Logs\DISM\dism.log 与 C:\Windows\Logs\CBS\CBS.log" }
+                    Write-Warn "DISM 返回 $code ($dismHex) -> $dismHint"
+                }
             } catch { Write-Warn "DISM 调用异常: $($_.Exception.Message)" }
         }
 
@@ -1467,7 +1548,10 @@ if ($ClientOnly) {
                         $sshdExe = $afterW
                         $installMode = "winget"; $installed = $true; Write-Ok "安装成功（winget: $pkgId）-> $afterW"
                     } else {
-                        Write-Warn "winget $pkgId 未成功（exit=$wcode）"
+                        # v8.4: 附十六进制与解读
+                        $wHex  = Format-Win32Code -Code ([int]$wcode)
+                        $wHint = Get-ErrorHint -Text ((($w | Out-String) + " " + $wHex))
+                        if ($wHint) { Write-Warn "winget $pkgId 未成功（exit=$wcode / $wHex）-> $wHint" } else { Write-Warn "winget $pkgId 未成功（exit=$wcode / $wHex）" }
                     }
                 } catch { Write-Warn "winget 调用异常: $($_.Exception.Message)" }
             }
@@ -1676,7 +1760,7 @@ if ($ClientOnly) {
             Write-Ok "公钥已写入 $env:USERNAME 的 authorized_keys（ACL: 用户 + SYSTEM + Administrators）"
             $pkPaths | ForEach-Object { Write-Host "      -> $_" -ForegroundColor DarkGray }
         } else {
-            Write-Host "    未写入当前用户 authorized_keys（尚无公钥或写入失败，见日志）" -ForegroundColor DarkGray
+            Write-Host "    当前用户 authorized_keys 暂未写入：公钥要到步骤 7 才生成（若届时仍为空见日志）" -ForegroundColor DarkGray
         }
     }
 
@@ -1723,23 +1807,42 @@ if ($ClientOnly) {
         # 内置规则 OpenSSH-Server-In-TCP 固定指向 22，换端口时不能算数；
         # 自定义规则名里带端口（$myRuleName 精确匹配），命中即代表当前端口被覆盖。
         $fastHit = @($fastHit | Where-Object { $_.Name -ne 'OpenSSH-Server-In-TCP' -or $Port -eq 22 })
-        $covered = @($fastHit | Where-Object { "$($_.Profile)" -in $allProfileNames }).Count -gt 0
+        # v8.4（回补 v7.7，接 v8.2 的配置档判定）：「存在 Allow」!=「真的放行」，还要看三件事：
+        #   a) 配置档是否覆盖全部活动网络（v8.2 已有）  b) 规则是否被限定到某程序/地址（v7.7 Test-FirewallRuleUnrestricted）
+        #   c) 是否有 Block 规则抵消（v7.7 Get-BlockingFirewallRule，查 ActiveStore 才看得到 GPO 下发的）
+        $blocking = @(Get-BlockingFirewallRule -Port $Port)
+        if ($blocking.Count -gt 0) {
+            $blNames = @($blocking | ForEach-Object { "$($_.DisplayName)" } | Select-Object -First 3) -join " / "
+            Write-Warn "存在入站阻止(Block)规则覆盖 TCP $Port：$blNames 。Block 优先于 Allow，放行规则会被抵消；确认后可 Remove-NetFirewallRule -Name <规则名>"
+        }
+        $fastFull = @($fastHit | Where-Object { "$($_.Profile)" -in $allProfileNames })
+        $covered  = @($fastFull | Where-Object { Test-FirewallRuleUnrestricted -Rule $_ -SshdExe $sshdExe }).Count -gt 0
 
         if ($covered) {
-            Write-Ok "防火墙已放行 TCP $Port（规则已存在，全配置档生效）"
+            Write-Ok "防火墙已放行 TCP $Port（规则已存在，全配置档生效，且未限定程序/地址）"
         } else {
-            # 慢速路径：兼容「别人用自定义规则放行过该端口」的情况（同样要求全配置档生效）
-            $existing = @(Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True -ErrorAction SilentlyContinue |
-                          Where-Object { "$($_.Profile)" -in $allProfileNames } |
-                          Get-NetFirewallPortFilter -ErrorAction SilentlyContinue |
-                          Where-Object { $_.Protocol -eq 'TCP' -and @($_.LocalPort) -contains [string]$Port })
+            # 慢速路径：兼容「别人用自定义规则放行过该端口」的情况。
+            # v8.4: 逐条看规则对象（不再只拿端口过滤器），同样过 Test-FirewallRuleUnrestricted
+            $existing = @()
+            $restricted = @()
+            foreach ($r in @(Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True -ErrorAction SilentlyContinue |
+                             Where-Object { "$($_.Profile)" -in $allProfileNames })) {
+                $pf = $r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
+                if (-not $pf -or $pf.Protocol -ne 'TCP') { continue }
+                if (-not (Test-FirewallPortInFilter -LocalPort $pf.LocalPort -Port $Port)) { continue }
+                if (Test-FirewallRuleUnrestricted -Rule $r -SshdExe $sshdExe) { $existing += $r } else { $restricted += $r }
+            }
             if ($existing.Count -gt 0) {
-                Write-Ok "防火墙已放行 TCP $Port（规则已存在，全配置档生效）"
+                Write-Ok "防火墙已放行 TCP $Port（规则已存在，全配置档生效，且未限定程序/地址）"
             } else {
+                if ($restricted.Count -gt 0) {
+                    $rn = @($restricted | ForEach-Object { "$($_.DisplayName)" } | Select-Object -First 3) -join " / "
+                    Write-Warn "已有全配置档允许 TCP $Port 的规则，但被限定到特定程序/地址/服务/接口/认证，不算真正放开：$rn"
+                }
                 # 只覆盖部分配置档（典型就是内置的 Private 规则）：先点名，再补 Any 规则
                 $partial = @($fastHit | Where-Object { "$($_.Profile)" -notin $allProfileNames })
                 if ($partial.Count -gt 0) {
-                    $seen = @($partial | ForEach-Object { "$($_.Profile)" } | Select-Object -Unique) -join ' / '
+                    $seen = @($partial | ForEach-Object { "$($_.Profile)" } | Select-Object -Unique) -join " / "
                     Write-Warn "现有规则只对 [$seen] 配置档生效（公用/域网络下 $Port 连不通），正在补一条全档规则"
                 }
                 try {

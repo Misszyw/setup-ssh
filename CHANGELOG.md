@@ -28,6 +28,37 @@
    文件多半是 `NotSigned`。`setup-ssh.ps1` 的签名闸门会拒收未签名负载 —— 所以离线包只能从
    "已正式安装 OpenSSH Server 的机器"上用 `Build-Bundle.ps1` 采集，不要手工拼包。
 
+# v8.4（2026-12-17）—— 回补 v7.7 的三项判定/解读（v8.3 本地版丢失，Win11 实机日志暴露）
+
+> 起点：DESKTOP-8C0LG93（Win11 专业版 build 26200）跑 `一键部署.cmd` 的日志。8/8 全绿，但：
+> - `[!] DISM 返回 -2146498224` —— 一个没人看得懂的十进制数字，没有十六进制、没有原因、没有说去哪看日志
+> - 没有检查 ActiveStore 里的 Block 规则、没有检查放行规则是否被限定（v7.7 有、v8.3 没了）
+>
+> 日志另一条主线：`-PreferOffline` 被自己的闸门拒（那份包 sshd.exe = NotSigned），回退 winget 装了 224.7s。
+> 这是旧包的问题，闸门行为正确，见 v8.3；桌面这份包实测 Valid / 9.5.6.4。
+
+## 改动
+
+| # | 项 | v8.3 | v8.4 |
+|---|---|---|---|
+| 1 | 错误码可读 | DISM 失败只印十进制 | 回补 `Format-Win32Code`（`0x{0:X8}`）与 `Get-ErrorHint`（v7.7 原表）；Add-WindowsCapability / DISM / winget 三处失败都附十六进制与解读；未收录的码提示看 DISM/CBS 日志 |
+| 2 | Block 规则 | 无 | 回补 `Get-BlockingFirewallRule`：查 `-PolicyStore ActiveStore`（含 GPO 下发），有覆盖端口的入站 Block 规则时告警 |
+| 3 | 规则被限定 | 无 | 回补 `Test-FirewallRuleUnrestricted`（Program / RemoteAddress / LocalAddress / Service / InterfaceType / Authentication 任一被限定即不算覆盖）与 `Test-FirewallPortInFilter`（`{22}`、`20-25`、`Any`） |
+| 4 | 步骤 3 文案 | 「未写入…（尚无公钥或写入失败）」每台机器都会出现 | 改为「暂未写入：公钥要到步骤 7 才生成」 |
+
+## 未做
+- 未移植 `Get-FirewallProfileBit / Get-EffectiveFirewallProfile / Test-FirewallRuleCoversProfiles / Get-FirewallPortFilterMap / Get-RulePortFilter`：v8.2 内联的「全档规则 + 回读」已覆盖其用途，v8.4 又叠加了受限判定
+- 未回补 `Test-HostReachable / Format-HostReach`：本地用更快的 `Test-TcpPort`
+- `Get-BlockingFirewallRule` 未做正向验证（测试机非管理员，建不了 Block 规则；本机 ActiveStore 的 Block 数为 0）；只验证了可调用与返回空
+
+## 验证（2026-12-17 本机，PowerShell 5.1 解析 + 执行）
+- `Parser::ParseFile(setup-ssh.ps1)` → PARSE_OK；UTF-8 BOM `EF BB BF` 在；136873 → 143692 字节
+- `_test/verify-v84.ps1`（27 项全 PASS）：
+  - T1 `Format-Win32Code` 4 项：`-2146498224 → 0x800F0950`、`-2147024891 → 0x80070005`、`0`、`3010`
+  - T2 `Get-ErrorHint` 7 项：DNS / WSUS / 组件源 / winget / 原文关键词 / 未收录码返回空 / 空串
+  - T3 `Test-FirewallPortInFilter` 10 项：精确、列表、范围内外、Any、`{22}`、带引号、数组
+  - T4 真实规则（只读）：本机 555 条入站 Allow → 判 true 57 / false 498；`Wi-Fi Direct Spooler Use (In)`（Program+Service 受限）判 false；`Remote Assistance (RA Server TCP-In)`（仅限 raserver.exe）传 raserver.exe 判 true、传 sshd.exe 判 false
+  - T5 `Get-BlockingFirewallRule -Port 65022` 可调用、返回 0 条
 # v9.1-win（2026-12-16）—— 全新 Win11 报「签名有问题」：先分清是哪一种，再对症
 
 > 起点：全新 Windows 11 上双击本包的 .cmd，提示「程序的签名有问题」。这句话至少对应 5 种完全不同的机制，
